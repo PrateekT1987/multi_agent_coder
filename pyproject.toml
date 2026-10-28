@@ -1,0 +1,61 @@
+[project]
+name = "multi-agent-coder"
+version = "0.1.0"
+description = "Multi-agent AI coder: Planner -> Coder -> Reviewer -> Tester over local Ollama + LangGraph + FastAPI + Docker sandbox"
+readme = "README.md"
+authors = [
+    { name = "Prateek Thambad", email = "thambadp@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "docker>=7.1.0",
+    "fastapi>=0.110.0",
+    "langchain-community>=0.3.0",
+    "langchain-core>=0.3.15",
+    "langchain-ollama>=0.2.3",
+    "langchain-openai>=1.7.2",
+    "langfuse>=2.50.0",
+    "langgraph>=0.2.39",
+    "psycopg[binary]>=3.1.0",
+    "pydantic>=2.8.0",
+    "pydantic-settings>=2.4.0",
+    "python-multipart>=0.0.9",
+    "qdrant-client>=1.9.0",
+    "redis>=5.0.0",
+    "sse-starlette>=2.1.0",
+    "uvicorn[standard]>=0.30.0",
+]
+
+[project.scripts]
+multi-agent-coder = "multi_agent_coder:main"
+
+[build-system]
+requires = ["uv_build>=0.12.19,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "ruff>=0.17.1",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py313"
+exclude = [".venv", "workspace", "dist", "build"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = [
+    "E501",   # long prompts/strings
+    "B008",   # FastAPI default-argument style
+    "SIM105", # contextlib.suppress is not clearer here
+    "SIM108", # ternary rewrites are not always better
+]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/*" = ["E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

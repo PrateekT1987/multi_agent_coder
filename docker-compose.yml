@@ -1,0 +1,53 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    restart: unless-stopped
+
+  # Optional vector store for RAG. Greenfield runs do not need it.
+  qdrant:
+    image: qdrant/qdrant:v1.12.4
+    profiles: ["rag"]
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+  api:
+    build: .
+    # Secrets (OPENROUTER_API_KEY, API_KEYS, ...) stay in .env, never in this file.
+    env_file:
+      - .env
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./workspace:/app/workspace
+      # Dependency cache shared with the sandbox containers (one install per requirements hash).
+      - sandbox_cache:/app/.sandbox-cache
+      # Required to launch sandbox containers. Residual risk: the Docker API is
+      # root-equivalent, so only run this stack on a host you trust.
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - QDRANT_URL=http://qdrant:6333
+      - WORKSPACE_DIR=/app/workspace
+      - SANDBOX_CACHE_DIR=/app/.sandbox-cache
+    # Match the image's appuser and give it access to the docker socket group.
+    user: "1000:1000"
+    group_add:
+      - "${DOCKER_GID:-999}"
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      - ollama
+    restart: unless-stopped
+
+volumes:
+  ollama_data:
+  qdrant_data:
+  sandbox_cache:

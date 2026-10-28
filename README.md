@@ -1,0 +1,125 @@
+# Multi-Agent AI Coder - Greenfield Optimized
+Production-ready multi-agent system using LangGraph + FastAPI + Docker sandbox, with pluggable LLMs (local Ollama `qwen2.5-coder:3b` or any OpenRouter/OpenAI-compatible hosted model).
+
+## Architecture for Greenfield
+Optimized for new projects: Planner -> RAG -> Coder -> Reviewer -> Tester loop.
+- **No legacy context bloat** - RAG is optional, defaults to best-practice scaffolding
+- **JSON-mode for 3B model** - mitigates weak tool-calling
+- **Sandboxed execution** - every `pytest` run happens in an ephemeral Docker container, no host pollution
+- **Self-repair loop** - test failures are mapped to concrete files (requirements/tests/src) and re-coded
+- **Observable** - streamed SSE events per node (planner, coder, reviewer, tester)
+
+## Quick Start (docker compose)
+```bash
+cp .env.example .env      # set API_KEYS (and OPENROUTER_API_KEY if needed)
+docker compose up -d --build
+# Sandbox image used to run generated tests (built on the host, used via the socket)
+./scripts/build_sandbox.sh
+# Pull models (first time ~2GB)
+docker exec -it $(docker compose ps -q ollama) ollama pull qwen2.5-coder:3b
+docker exec -it $(docker compose ps -q ollama) ollama pull nomic-embed-text
+
+# API
+curl http://localhost:8000/health
+
+# Create greenfield project
+curl -X POST http://localhost:8000/run \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: $API_KEY" \
+  -d '{"task": "Build a FastAPI URL shortener with SQLite, with tests and Dockerfile", "project_name": "url-shortener"}'
+```
+
+## Quick Start (local dev, uses host Ollama)
+```bash
+uv sync
+./scripts/build_sandbox.sh          # sandbox image with pytest+FastAPI preinstalled
+uv run uvicorn app.api.main:app --host 127.0.0.1 --port 8000
+```
+
+## LLM provider
+`LLM_PROVIDER` selects the chat backend (embeddings always use local Ollama + `nomic-embed-text`):
+
+- `ollama` (default): local `OLLAMA_MODEL` (`qwen2.5-coder:3b`). Fully offline; slow on CPU (~1.5-3 tok/s).
+- `openrouter`: any OpenAI-compatible hosted model via `OPENROUTER_API_KEY` + `OPENROUTER_MODEL`
+  (e.g. `nvidia/nemotron-3-ultra-550b-a55b:free`). Full E2E runs drop from ~1-2h to <10min.
+
+```bash
+echo 'LLM_PROVIDER=openrouter
+OPENROUTER_API_KEY=sk-or-...
+OPENROUTER_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free' >> .env
+```
+
+See `.env.example` for all knobs (`MAX_ITERATIONS`, `FILE_REVISE_LIMIT`, `LLM_REQUEST_TIMEOUT`, ...).
+
+## API
+All endpoints except `/health` require the `X-API-Key` header (keys from `API_KEYS`).
+Without configured keys the run endpoints return `503` (secure by default).
+
+- `POST /run` - stream events (planner, coder, reviewer, tester); always ends with a
+  `done` event carrying `status` (`done` / `failed` / `timeout` / `error`) and
+  `tests_passed`; failures emit an `error` event first
+- `POST /run/sync` - blocking, returns final state (`status`, `tests_passed`, logs)
+- `GET /projects` - list workspace projects
+- `GET /projects/{name}` - list files in a project (`404` if missing)
+- `GET /health` - public liveness probe (no secrets, no host paths)
+
+Admission control: `RATE_LIMIT_PER_MINUTE` per key, `MAX_CONCURRENT_RUNS` in-flight
+runs (`429` + `Retry-After`), `RUN_TIMEOUT` whole-run wall clock (`504` / SSE `error`),
+and request caps (task <= 4000 chars, project names `[A-Za-z0-9_-]{1,64}`).
+
+```bash
+curl -N -X POST http://127.0.0.1:8000/run \
+  -H 'Content-Type: application/json' \
+  -H "X-API-Key: $API_KEY" \
+  -d '{"project_name":"demo","task":"Build a CLI todo app with pytest tests"}'
+```
+
+## Workspace
+All generated code goes to `workspace/<project_name>/`
+
+## Sandbox isolation
+Generated code is untrusted and only ever runs inside a throwaway container:
+
+- **No host fallback** - if the Docker daemon is unreachable the run fails
+  (`unavailable` in `/health`, `status: failed` on the run) instead of executing locally.
+- **Non-root** - containers run as the invoking uid/gid (never root), so generated
+  files and caches stay owned by you.
+- **No network** during the test phase. `requirements.txt` is installed in a separate,
+  explicitly networked phase into `.sandbox-cache/<project>/deps`, keyed by a hash of
+  the effective requirements, so unchanged projects never rerun pip.
+- **Bounded** - `--cap-drop ALL`, `no-new-privileges`, read-only root filesystem with a
+  64 MB `/tmp` tmpfs, pids limit, and memory/CPU caps (`SANDBOX_MEMORY`, `SANDBOX_CPUS`,
+  `SANDBOX_PIDS_LIMIT`).
+- **No bytecode litter** - `PYTHONPYCACHEPREFIX` sends `compileall` output to `/tmp`.
+
+Residual risk: the API needs the Docker socket to launch sandboxes, and the Docker API
+is root-equivalent. Run the stack on a host you trust, or front the socket with a proxy.
+
+## Development
+```bash
+uv sync                 # single dependency source: pyproject.toml + uv.lock
+uv run pytest           # unit tests (no LLM, Docker or Qdrant needed)
+uv run ruff check app tests
+uv run ruff format app tests
+```
+
+CI (`.github/workflows/ci.yml`) runs lint, format check and the full test suite on every
+push and pull request.
+
+## Why this stack?
+LangGraph > CrewAI for prod: explicit state, retries, conditional edges, Postgres checkpoint.
+Qwen 3B needs constrained outputs: we use json mode + Pydantic validation.
+
+## Production checklist
+Done: API-key auth + rate/concurrency admission control, request caps, fail-closed review,
+compile gate, terminal SSE status contract, sandbox isolation (non-root, offline tests,
+caps/pids/memory limits), 404-without-creation reads, single dependency source, non-root
+image, CI.
+
+Remaining:
+- [ ] Durable runs: checkpointing, job queue and cancellation across restarts
+- [ ] Multi-replica: move the in-process rate limiter/concurrency cap to Redis
+- [ ] Structured logging, correlation IDs and metrics
+- [ ] Put Ollama behind vLLM for scale
+- [ ] Human-in-the-loop interrupt before git push
+- [ ] Docker socket proxy (or rootless Docker) for the sandbox launcher

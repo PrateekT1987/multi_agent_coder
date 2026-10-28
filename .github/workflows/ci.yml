@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      # Single dependency source: pyproject.toml + uv.lock
+      - run: uv sync --frozen
+
+      - name: Lint
+        run: uv run ruff check app tests
+
+      - name: Format check
+        run: uv run ruff format --check app tests
+
+      # The suite uses fakes for Docker, the LLM and Qdrant: no services needed.
+      - name: Tests
+        run: uv run pytest

@@ -1,0 +1,12 @@
+.venv
+.git
+.github
+workspace
+.sandbox-cache
+.e2e-logs
+__pycache__
+*.pyc
+.env
+.pytest_cache
+.ruff_cache
+tests

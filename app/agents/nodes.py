@@ -1,0 +1,440 @@
+import ast
+import json
+import re
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from app.agents.prompts import CODER_PROMPT, PLANNER_PROMPT, REVIEWER_PROMPT, TESTER_PROMPT
+from app.core.config import settings
+from app.core.llm import get_llm
+from app.graph.state import CodingState
+from app.tools.file_tools import get_all_files_content, list_files, write_file
+from app.tools.rag import retrieve_context
+from app.tools.sandbox import run_in_sandbox
+
+DEFAULT_MANIFEST = [
+    {"path": "src/main.py", "purpose": "main app"},
+    {"path": "requirements.txt", "purpose": "deps"},
+    {"path": "tests/test_main.py", "purpose": "tests"},
+]
+
+
+def strip_fences(text: str) -> str:
+    text = text.strip()
+    if text.startswith("```"):
+        nl = text.find("\n")
+        text = text[nl + 1 :] if nl != -1 else text
+        if text.rstrip().endswith("```"):
+            text = text.rstrip()[:-3]
+    return text.strip()
+
+
+def parse_json_output(text: str) -> dict:
+    """qwen2.5-coder:3b sometimes wraps JSON in ```json fences or prose."""
+    if not text:
+        return {}
+    text = strip_fences(text)
+
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            return data
+        return {"result": data}
+    except Exception:
+        pass
+
+    # salvage the outermost object even if surrounded by prose
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            data = json.loads(text[start : end + 1])
+            if isinstance(data, dict):
+                return data
+        except Exception as e:
+            print(f"JSON parse failed: {e} \nRaw: {text[:500]}")
+    else:
+        print(f"JSON parse failed: no object in Raw: {text[:500]}")
+    return {}
+
+
+def extract_code(data: dict) -> str | None:
+    """Pull a usable source file out of the model response, or None if unusable."""
+    content = data.get("content")
+    if isinstance(content, list):
+        content = "".join(str(c) for c in content)
+    if not isinstance(content, str) or not content.strip():
+        return None
+    content = strip_fences(content)
+    if not content.strip():
+        return None
+    # Guard against the model echoing raw JSON instead of code
+    if content.lstrip().startswith("{") and '"content"' in content:
+        return None
+    return content
+
+
+def _log(state: CodingState, msg: str) -> None:
+    state["logs"] = [*(state.get("logs") or []), msg]
+
+
+def safe_invoke(llm, prompt: str) -> str:
+    """
+    Invoke the LLM with a hard wall-clock deadline.
+
+    ChatOllama streams SSE internally (which resets httpx read timeouts per chunk),
+    so we force stream=False AND guard with a future timeout. On timeout/transport
+    errors we return '' so the graph keeps moving instead of hanging forever.
+    """
+    timeout = settings.llm_request_timeout
+    ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="llm-call")
+    try:
+        future = ex.submit(llm.invoke, prompt, stream=False)
+        resp = future.result(timeout=timeout)
+        return getattr(resp, "content", "") or ""
+    except Exception as e:
+        print(f"LLM invoke failed/timed out after {timeout}s: {type(e).__name__}: {e}")
+        return ""
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+
+def _clean_manifest(raw: Any) -> list[dict]:
+    if not isinstance(raw, list):
+        return list(DEFAULT_MANIFEST)
+    out = []
+    for item in raw:
+        if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
+            out.append({"path": item["path"].strip(), "purpose": str(item.get("purpose", ""))})
+        elif isinstance(item, str) and item.strip():
+            out.append({"path": item.strip(), "purpose": ""})
+    return out or list(DEFAULT_MANIFEST)
+
+
+def _clean_plan(raw: Any, task: str) -> list[str]:
+    if isinstance(raw, list):
+        plan = [str(p) for p in raw if str(p).strip()]
+        if plan:
+            return plan
+    return [task]
+
+
+def sanitize_run_command(command: str) -> str:
+    """Only let test-ish, shell-safe commands through to the sandbox/fallback."""
+    command = (command or "").strip()
+    if not command or not re.fullmatch(r"[A-Za-z0-9 _./=:%'\-]*", command):
+        return "pytest -v"
+    if "pytest" not in command and "unittest" not in command:
+        return "pytest -v"
+    return command
+
+
+# Unambiguous pip resolution failures - only requirements.txt can fix these.
+# NB: never match generic text like "pip install" - pip's own success notice
+# ("To update, run: pip install --upgrade pip") appears in every run's logs.
+PIP_RESOLVE_MARKERS = (
+    "no matching distribution",
+    "could not find a version that satisfies",
+    "could not find a version that matches",
+    "invalid requirement",
+    "no versions found",
+)
+
+# Tracebacks name the real offending files; import errors name the missing export.
+TRACEBACK_FILE_RE = re.compile(r'File "([^"]+\.py)"')
+IMPORT_NAME_RE = re.compile(r"cannot import name '[^']+' from '([^']+)'")
+
+
+def is_test_file(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1].lower()
+    return (
+        (path.startswith("tests/") and name.endswith(".py"))
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+    )
+
+
+def normalize_requirements(content: str) -> str:
+    """Loosen exact pins from the small model.
+
+    qwen2.5-coder:3b writes pins like ``fastapi==0.114`` that pip cannot match
+    against real releases (``0.114.0``); it also echoes a broken file verbatim
+    on repair passes. Converting ``pkg==X`` to ``pkg>=X`` lets pip resolve any
+    real release, matching the prompt rule (prefer >=).
+    """
+    return re.sub(r"(?m)^([A-Za-z0-9][A-Za-z0-9._-]*(?:\[[^\]]+\])?)==", r"\1>=", content)
+
+
+def build_fix_queue(project_name: str, test_logs: str) -> list[dict]:
+    """Map sandbox failure output to the files the coder should repair."""
+    logs = (test_logs or "").lower()
+    project_files = list_files(project_name)
+    test_files = [f for f in project_files if is_test_file(f)]
+    queue: list[dict] = []
+
+    if "requirements.txt" in project_files and any(m in logs for m in PIP_RESOLVE_MARKERS):
+        # Unambiguous dependency-resolution failure; tests/src are healthy and get
+        # re-queued from fresh logs once deps install (saves a whole repair round).
+        return [{"path": "requirements.txt", "purpose": "Fix dependencies so the test install succeeds"}]
+
+    # A missing third-party module usually means requirements.txt omitted a dep;
+    # project-internal import failures (src./tests.) are code bugs, not dep bugs.
+    missing = re.findall(r"no module named '([^']+)'", logs)
+    if "requirements.txt" in project_files and (
+        ("modulenotfounderror" in logs or "cannot find module" in logs)
+        and (not missing or any(m.split(".")[0] not in ("src", "tests") for m in missing))
+    ):
+        queue.append(
+            {"path": "requirements.txt", "purpose": "Add the missing dependency to requirements.txt"}
+        )
+
+    # Repair targets the generic heuristic would miss: files in the traceback and
+    # the module an `ImportError: cannot import name ...` points at.
+    raw = test_logs or ""
+    project_set = set(project_files)
+
+    def _rel(raw_path: str) -> str:
+        rel = raw_path.replace("\\", "/")
+        return rel.split("/ws/", 1)[1] if "/ws/" in rel else rel
+
+    extra: list[str] = []
+    for raw_path in TRACEBACK_FILE_RE.findall(raw):
+        rel = _rel(raw_path)
+        if rel in project_set and not is_test_file(rel) and rel not in extra:
+            extra.append(rel)
+    for module in IMPORT_NAME_RE.findall(raw):
+        rel = module.replace(".", "/") + ".py"
+        if rel in project_set and rel not in extra:
+            extra.append(rel)
+    for module in re.findall(r"no module named '([^']+)'", raw):
+        rel = module.replace(".", "/") + ".py"
+        if rel in project_set and rel not in extra:
+            extra.append(rel)
+    for rel in extra[:4]:
+        queue.append({"path": rel, "purpose": "Fix the failing import/traceback in this file"})
+
+    for tf in (test_files or ["tests/test_main.py"])[:1]:
+        queue.append(
+            {"path": tf, "purpose": "Fix test imports, fixtures and assertions so pytest collects and passes"}
+        )
+    queue.append({"path": "src/main.py", "purpose": "Fix application code so the failing tests pass"})
+
+    seen: set[str] = set()
+    deduped = []
+    for item in queue:
+        if item["path"] not in seen:
+            seen.add(item["path"])
+            deduped.append(item)
+    return deduped
+
+
+def planner_node(state: CodingState) -> CodingState:
+    llm = get_llm(temperature=0.1, json_mode=True, num_predict=2048)
+    prompt = PLANNER_PROMPT.format(task=state["task"])
+    data = parse_json_output(safe_invoke(llm, prompt))
+
+    state["plan"] = _clean_plan(data.get("plan"), state["task"])
+    state["architecture"] = str(data.get("architecture") or "FastAPI + pytest")
+    state["file_manifest"] = _clean_manifest(data.get("file_manifest"))
+    state["status"] = "scaffolding"
+    state["iteration"] = 0
+    _log(state, f"Plan: {state['architecture']} | {len(state['file_manifest'])} files")
+    return state
+
+
+def rag_node(state: CodingState) -> CodingState:
+    ctx, docs = retrieve_context(state["task"])
+    state["context"] = ctx
+    state["retrieved_docs"] = docs
+    return state
+
+
+def coder_node(state: CodingState) -> CodingState:
+    llm = get_llm(temperature=0.2, json_mode=True, num_predict=settings.llm_num_predict)
+    manifest = state.get("file_manifest") or []
+    files = dict(state.get("files") or {})
+    files_created = set(files.keys())
+
+    # next un-scaffolded manifest entry
+    next_file = next((f for f in manifest if f["path"] not in files_created), None)
+
+    if not next_file:
+        fix_queue = list(state.get("fix_queue") or [])
+        if fix_queue:
+            next_file = fix_queue.pop(0)
+            state["fix_queue"] = fix_queue
+        elif state.get("review_feedback") and not state.get("review_passed"):
+            current = state.get("current_file") or {}
+            next_file = {
+                "path": current.get("path", manifest[0]["path"] if manifest else "src/main.py"),
+                "purpose": f"Fix: {state['review_feedback']}",
+            }
+        else:
+            state["status"] = "reviewing"
+            return state
+
+    existing = get_all_files_content(state["project_name"])
+    prompt = CODER_PROMPT.format(
+        task=state["task"],
+        architecture=state.get("architecture", ""),
+        plan="\n".join(state.get("plan") or []),
+        file_path=next_file["path"],
+        purpose=next_file.get("purpose", ""),
+        existing_files=existing[:4000],
+        context=(state.get("context") or "")[:2000],
+    )
+
+    data = parse_json_output(safe_invoke(llm, prompt))
+
+    path = data.get("path") or next_file["path"]
+    content = extract_code(data)
+
+    # Never persist syntactically invalid Python: qwen2.5-coder:3b sometimes
+    # emits literal "\n" sequences mid-line (double-escaped JSON strings),
+    # which fails pytest collection. Discard and retry on the next pass.
+    if content is not None and path.endswith(".py"):
+        try:
+            ast.parse(content)
+        except SyntaxError as e:
+            _log(state, f"SyntaxError in generated {path} line {e.lineno} ({e.msg}) - discarding")
+            content = None
+
+    if content is None:
+        # never write garbage - leave the file for the next loop iteration
+        _log(state, f"No usable content for {next_file['path']} (will retry)")
+        state["status"] = "coding"
+        state["iteration"] = state.get("iteration", 0) + 1
+        return state
+
+    if Path(path).name.startswith("requirements") and path.endswith(".txt"):
+        content = normalize_requirements(content)
+
+    try:
+        write_file(state["project_name"], path, content)
+        files[path] = content
+        state["files"] = files
+        state["current_file"] = {"path": path, "content": content, "purpose": next_file.get("purpose", "")}
+        state["iteration"] = state.get("iteration", 0) + 1
+        state["status"] = "coding"
+        _log(state, f"Coded {path} ({len(content)} chars)")
+    except Exception as e:
+        _log(state, f"Write failed {path}: {e}")
+
+    if len(files) >= len(manifest):
+        state["status"] = "reviewing"
+    return state
+
+
+def reviewer_node(state: CodingState) -> CodingState:
+    current = state.get("current_file")
+    if not current:
+        state["review_passed"] = True
+        state["review_feedback"] = "APPROVE - no file"
+        return state
+
+    llm = get_llm(temperature=0.1, json_mode=True, num_predict=2048)
+    prompt = REVIEWER_PROMPT.format(file_path=current["path"], content=current["content"][:8000])
+    data = parse_json_output(safe_invoke(llm, prompt))
+    path = current["path"]
+
+    if not data:
+        # Fail closed: an unavailable/unparseable reviewer must never approve.
+        _log(state, f"Review {path}: reviewer unavailable (no parseable verdict) - failing closed")
+        passed = False
+        feedback = "REVISE: reviewer produced no parseable verdict"
+    else:
+        passed = bool(data.get("passed", False))
+        feedback = str(data.get("feedback") or ("APPROVE" if passed else "REVISE (no detail)"))
+
+    # Deterministic guard: the small model ships a nonexistent "dotenv" package
+    # even when the prompt explicitly forbids it; catch it without an LLM round.
+    if path == "requirements.txt" and re.search(r"(?im)^\s*dotenv\b", current["content"]):
+        passed = False
+        feedback = "REVISE: PyPI package is python-dotenv, not dotenv (dotenv==0.20.0 does not exist)"
+
+    # Per-file revise cap: stop the model from REVISE-looping one file forever.
+    revises = dict(state.get("file_revises") or {})
+    if passed:
+        revises[path] = 0
+    else:
+        count = revises.get(path, 0) + 1
+        revises[path] = count
+        if count >= settings.file_revise_limit:
+            passed = True
+            feedback = f"APPROVE (auto after {count} review rounds): {feedback[:200]}"
+            _log(state, f"Review {path}: revise limit reached, accepting")
+    state["file_revises"] = revises
+
+    state["review_passed"] = passed
+    state["review_feedback"] = feedback
+    _log(state, f"Review {path}: {feedback[:100]}")
+
+    if not passed or len(state.get("files") or {}) < len(state.get("file_manifest") or []):
+        state["status"] = "coding"
+    else:
+        state["status"] = "testing"
+    return state
+
+
+def tester_node(state: CodingState) -> CodingState:
+    llm = get_llm(temperature=0.2, json_mode=True, num_predict=1536)
+    files_summary = "\n".join(f"{k}: {len(v)} chars" for k, v in (state.get("files") or {}).items())
+
+    prompt = TESTER_PROMPT.format(files=files_summary, task=state["task"])
+    data = parse_json_output(safe_invoke(llm, prompt))
+
+    project_files = list_files(state["project_name"])
+    test_files = [f for f in project_files if is_test_file(f)]
+
+    # Deterministic QA step: make project-root imports (from src.main import app) work under pytest
+    if "pytest.ini" not in project_files and "pyproject.toml" not in project_files:
+        try:
+            write_file(state["project_name"], "pytest.ini", "[pytest]\npythonpath = .\ntestpaths = tests\n")
+            _log(state, "Wrote pytest.ini (pythonpath=.)")
+        except Exception as e:
+            _log(state, f"pytest.ini write failed: {e}")
+
+    if data.get("test_path") and data.get("test_content") and not test_files:
+        generated = strip_fences(str(data["test_content"]))
+        if str(data["test_path"]).endswith(".py"):
+            try:
+                ast.parse(generated)
+            except SyntaxError as e:
+                _log(state, f"Generated {data['test_path']} has SyntaxError line {e.lineno} - not writing")
+                generated = None
+        if generated is not None:
+            try:
+                write_file(state["project_name"], data["test_path"], generated)
+                files = dict(state.get("files") or {})
+                files[data["test_path"]] = generated
+                state["files"] = files
+            except Exception as e:
+                _log(state, f"Test write failed: {e}")
+
+    run_cmd = sanitize_run_command(str(data.get("run_command") or "pytest -v"))
+    result = run_in_sandbox(state["project_name"], run_cmd, compile_gate=True)
+    state["test_results"] = result["logs"]
+    state["tests_passed"] = result["success"]
+    if result.get("unavailable"):
+        # No sandbox: fail fast instead of re-coding against an environment we don't have.
+        state["status"] = "failed"
+        state["fix_queue"] = []
+        _log(state, "Sandbox unavailable - run failed instead of executing generated code on the host")
+        return state
+    _log(state, f"Tests: {'PASS' if result['success'] else 'FAIL'} - {run_cmd}")
+
+    if result["success"]:
+        state["status"] = "done"
+        state["fix_queue"] = []
+    elif state.get("fix_attempts", 0) + 1 < settings.max_iterations:
+        attempts = state.get("fix_attempts", 0) + 1
+        state["fix_attempts"] = attempts
+        state["status"] = "coding"
+        state["review_feedback"] = f"Fix tests: {result['logs'][:1000]}"
+        state["review_passed"] = False
+        state["fix_queue"] = build_fix_queue(state["project_name"], result["logs"])
+        _log(state, f"Queued fixes (attempt {attempts}): {[f['path'] for f in state['fix_queue']]}")
+    else:
+        state["fix_attempts"] = state.get("fix_attempts", 0) + 1
+        state["status"] = "failed"
+    return state
