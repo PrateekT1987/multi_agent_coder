@@ -62,7 +62,8 @@ def test_ok(tmp_path):
 
 
 def test_import_of_missing_name_is_reported_with_suggestion(project):
-    issues = coherence.check_test_file(project, "tests/test_x.py", "from src.main import TASKS_FILE\n")
+    content = "from src.main import TASKS_FILE\n\ndef test_x():\n    assert TASKS_FILE\n"
+    issues = coherence.check_test_file(project, "tests/test_x.py", content)
 
     assert len(issues) == 1
     assert "TASKS_FILE" in issues[0].message
@@ -117,12 +118,13 @@ def test_missing_project_module_is_reported(project):
 
 def test_missing_module_is_lenient_while_scaffolding(project):
     # The reviewer must not reject a test whose module simply is not written yet.
-    assert coherence.check_test_file(project, "tests/test_x.py", "from src.helpers import thing\n") == []
+    content = "from src.helpers import thing\n\ndef test_x():\n    assert thing\n"
+    assert coherence.check_test_file(project, "tests/test_x.py", content) == []
 
 
 def test_namespace_package_import_is_understood(project):
-    good = "from src import models\n\nassert models.TASKS_FILE\n"
-    bad = "from src import models\n\nassert models.NOPE\n"
+    good = "from src import models\n\ndef test_x():\n    assert models.TASKS_FILE\n"
+    bad = "from src import models\n\ndef test_x():\n    assert models.NOPE\n"
 
     assert coherence.check_test_file(project, "tests/test_ok.py", good) == []
     issues = coherence.check_test_file(project, "tests/test_bad.py", bad)
@@ -166,13 +168,17 @@ def test_check_project_aggregates_and_dedupes(project):
     file_tools.write_file("demo", "tests/test_b.py", "from src.main import NOPE\n")
 
     issues = coherence.check_project(project)
+    import_issues = [issue for issue in issues if "NOPE" in issue.message]
 
-    assert len(issues) == 2
-    assert {i.test_file for i in issues} == {"tests/test_a.py", "tests/test_b.py"}
+    assert len(import_issues) == 2
+    assert {i.test_file for i in import_issues} == {"tests/test_a.py", "tests/test_b.py"}
 
 
 def test_third_party_imports_are_ignored(project):
-    test = "import pytest\nfrom pathlib import Path\n\ndef test_x():\n    assert Path('.') and pytest\n"
+    test = (
+        "import pytest\nfrom pathlib import Path\nfrom src.main import main\n\n"
+        "def test_x():\n    assert Path('.') and pytest and main([]) == 0\n"
+    )
 
     assert coherence.check_test_file(project, "tests/test_x.py", test) == []
 
@@ -206,3 +212,58 @@ def test_source_file_missing_import_is_reported(project):
         coherence.check_source_file("src/main.py", "import json\n\ndef main():\n    return json.dumps({})\n")
         == []
     )
+
+
+def test_test_file_without_tests_is_rejected(project):
+    content = "from src.main import main\n\ndef helper():\n    assert main([]) == 0\n"
+
+    issues = coherence.check_test_file(project, "tests/test_x.py", content)
+
+    assert any("defines no test_" in issue.message for issue in issues)
+
+
+def test_test_file_without_assertions_is_rejected(project):
+    content = "from src.main import main\n\ndef test_x():\n    main([])\n"
+
+    issues = coherence.check_test_file(project, "tests/test_x.py", content)
+
+    assert any("no assertions" in issue.message for issue in issues)
+
+
+def test_constant_only_assertions_are_rejected(project):
+    content = "from src.main import main\n\ndef test_x():\n    main([])\n    assert True\n"
+
+    issues = coherence.check_test_file(project, "tests/test_x.py", content)
+
+    assert any("constant" in issue.message for issue in issues)
+
+
+def test_test_file_that_never_imports_the_project_is_rejected(project):
+    issues = coherence.check_test_file(project, "tests/test_x.py", "def test_x():\n    assert 1 == 2\n")
+
+    assert any("does not import project code" in issue.message for issue in issues)
+
+
+def test_generated_acceptance_file_bypasses_design_checks(project):
+    from app.tools.acceptance import ACCEPTANCE_TEST_PATH
+
+    content = "import subprocess\n\nsubprocess.run(['true'])\n"
+    file_tools.write_file("demo", ACCEPTANCE_TEST_PATH, content)
+
+    assert coherence.check_test_file(project, ACCEPTANCE_TEST_PATH, content) == []
+    assert coherence.check_project(project) == []
+
+
+def test_an_empty_test_function_is_rejected_even_when_others_assert(project):
+    content = (
+        "from src.main import main\n\n"
+        "def test_good():\n"
+        "    assert main([]) == 0\n\n"
+        "def test_empty():\n"
+        "    main([])\n"
+    )
+
+    issues = coherence.check_test_file(project, "tests/test_x.py", content)
+
+    assert any("test_empty has no assertions" in issue.message for issue in issues)
+    assert not any("test_good has no assertions" in issue.message for issue in issues)

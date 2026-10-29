@@ -13,6 +13,7 @@ import difflib
 import symtable
 from dataclasses import dataclass, field
 
+from app.tools.acceptance import is_generated_test
 from app.tools.file_tools import list_files, read_file
 
 SOURCE_ROOTS = ("src", "app")
@@ -369,6 +370,54 @@ def _undefined_globals(source: str, filename: str) -> list[str]:
     return missing
 
 
+def _check_test_design(tree: ast.AST, modules: dict[str, Module], test_path: str) -> list[Issue]:
+    """Reject tests that cannot prove anything: no tests, no asserts, no source."""
+    issues: list[Issue] = []
+    tests = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name.startswith("test_")
+    ]
+    if not tests:
+        return [Issue(test_path, "defines no test_* functions")]
+
+    asserts = [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+    uses_raises = any(isinstance(node, ast.Attribute) and node.attr == "raises" for node in ast.walk(tree))
+    if not asserts and not uses_raises:
+        issues.append(Issue(test_path, "contains no assertions (no assert, no pytest.raises)"))
+    elif asserts and all(isinstance(assertion.test, ast.Constant) for assertion in asserts):
+        issues.append(Issue(test_path, "every assertion is a constant (assert True)"))
+
+    # An empty test function proves nothing even when other tests in the file assert.
+    for test in tests:
+        body_asserts = any(isinstance(node, ast.Assert) for node in ast.walk(test))
+        body_raises = any(
+            isinstance(node, ast.Attribute) and node.attr == "raises" for node in ast.walk(test)
+        )
+        if not body_asserts and not body_raises:
+            issues.append(Issue(test_path, f"{test.name} has no assertions"))
+
+    imports_source = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports_source |= any(
+                alias.name.split(".")[0] in SOURCE_ROOTS or alias.name in modules for alias in node.names
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.split(".")[0] in SOURCE_ROOTS or node.module in modules:
+                imports_source = True
+            else:
+                imports_source |= any(f"{node.module}.{a.name}" in modules for a in node.names)
+    imports_subprocess = any(
+        (isinstance(node, ast.Import) and any(a.name == "subprocess" for a in node.names))
+        or (isinstance(node, ast.ImportFrom) and node.module == "subprocess")
+        for node in ast.walk(tree)
+    )
+    if modules and not imports_source and not imports_subprocess:
+        issues.append(Issue(test_path, "does not import project code, so it cannot test the source"))
+    return issues
+
+
 def check_test_source(
     test_path: str, content: str, modules: dict[str, Module], strict: bool = True
 ) -> list[Issue]:
@@ -390,6 +439,8 @@ def check_test_source(
                 f"uses undefined name(s) {missing[:3]} without importing or defining them",
             )
         )
+    if not is_generated_test(test_path):
+        found.extend(_check_test_design(tree, modules, test_path))
     seen: set[str] = set()
     issues: list[Issue] = []
     for issue in found:

@@ -10,6 +10,12 @@ Optimized for new projects: Planner -> RAG -> Coder -> Reviewer -> Tester loop.
 - **Test/source coherence** - the coder and reviewer see the real public API of the source modules, and
   deterministic AST checks (undefined names, missing imports/attributes, call arity, `mock.patch` targets)
   reject contradictory tests before a sandbox run, so repairs get exact messages instead of a traceback
+- **Deterministic acceptance tests** - for CLI specs the orchestrator parses the documented commands
+  and writes `tests/test_acceptance_spec.py` itself: it drives the real entry point
+  (`python -m src.main`) in a temp dir and checks `--help`, missing-argument exit codes, persistence
+  and the add/list/done/remove lifecycle. The file is read-only - a failure always targets the app
+- **Test design gate** - tests that define no `test_*`, assert nothing, only assert constants, or never
+  import the project are rejected before the sandbox
 - **Observable** - streamed SSE events per node (planner, coder, reviewer, tester)
 
 ## Quick Start (docker compose)
@@ -117,7 +123,7 @@ Qwen 3B needs constrained outputs: we use json mode + Pydantic validation.
 Done: API-key auth + rate/concurrency admission control, request caps, fail-closed review,
 compile gate, terminal SSE status contract, sandbox isolation (non-root, offline tests,
 caps/pids/memory limits), 404-without-creation reads, single dependency source, non-root
-image, CI, static test/source coherence gate.
+image, CI, static test/source coherence gate, deterministic CLI acceptance tests, test design gate.
 
 Remaining:
 - [ ] Durable runs: checkpointing, job queue and cancellation across restarts

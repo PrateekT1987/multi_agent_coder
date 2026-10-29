@@ -133,3 +133,64 @@ def test_reviewer_rejects_missing_import_in_source(project, monkeypatch):
 
     assert out["review_passed"] is False
     assert "json" in out["review_feedback"]
+
+
+CLI_TASK = (
+    "A command-line tool. Commands: add <title>, list. Store everything in tasks.json and use argparse."
+)
+
+
+def test_tester_writes_acceptance_tests_from_the_spec(project, monkeypatch):
+    monkeypatch.setattr(nodes, "get_llm", lambda **kwargs: FakeLLM({}))
+    monkeypatch.setattr(
+        nodes,
+        "run_in_sandbox",
+        lambda *a, **k: {"success": True, "logs": "ok", "exit_code": 0},
+    )
+
+    out = nodes.tester_node(base_state(task=CLI_TASK, files={}))
+
+    assert "tests/test_acceptance_spec.py" in out["files"]
+    written = file_tools.read_file("demo", "tests/test_acceptance_spec.py")
+    assert "ENTRY = 'src.main'" in written
+    assert "tasks.json" in written
+    assert any("from the spec" in line for line in out["logs"])
+    assert out["status"] == "done"
+
+
+def test_tester_skips_acceptance_for_a_non_cli_task(project, monkeypatch):
+    monkeypatch.setattr(nodes, "get_llm", lambda **kwargs: FakeLLM({}))
+    monkeypatch.setattr(
+        nodes,
+        "run_in_sandbox",
+        lambda *a, **k: {"success": True, "logs": "ok", "exit_code": 0},
+    )
+
+    out = nodes.tester_node(base_state(task="Build a FastAPI service.", files={}))
+
+    assert "tests/test_acceptance_spec.py" not in out["files"]
+    assert "tests/test_acceptance_spec.py" not in file_tools.list_files("demo")
+
+
+def test_acceptance_failure_targets_the_entry_not_the_generated_test(project):
+    file_tools.write_file("demo", "tests/test_acceptance_spec.py", "generated\n")
+    file_tools.write_file("demo", "tests/test_cli.py", "from src.main import main\n")
+
+    queue = nodes.build_fix_queue("demo", "FAILED tests/test_acceptance_spec.py::test_help - AssertionError")
+    paths = [item["path"] for item in queue]
+
+    assert "src/main.py" in paths
+    assert "tests/test_acceptance_spec.py" not in paths
+
+
+def test_acceptance_repair_purpose_survives_queue_dedupe(project):
+    file_tools.write_file("demo", "tests/test_acceptance_spec.py", "generated\n")
+    logs = (
+        "FAILED tests/test_acceptance_spec.py::test_x - AssertionError\n"
+        '  File "/ws/src/main.py", line 3, in main\n'
+    )
+
+    queue = nodes.build_fix_queue("demo", logs)
+    entry = next(item for item in queue if item["path"] == "src/main.py")
+
+    assert "acceptance" in entry["purpose"]

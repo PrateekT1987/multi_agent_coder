@@ -9,6 +9,12 @@ from app.agents.prompts import CODER_PROMPT, PLANNER_PROMPT, REVIEWER_PROMPT, TE
 from app.core.config import settings
 from app.core.llm import get_llm
 from app.graph.state import CodingState
+from app.tools.acceptance import (
+    is_generated_test,
+    parse_cli_spec,
+    pick_entry_path,
+    render_acceptance_tests,
+)
 from app.tools.coherence import (
     api_summary,
     build_coherence_queue,
@@ -177,7 +183,9 @@ def build_fix_queue(project_name: str, test_logs: str) -> list[dict]:
     """Map sandbox failure output to the files the coder should repair."""
     logs = (test_logs or "").lower()
     project_files = list_files(project_name)
-    test_files = [f for f in project_files if is_test_file(f)]
+    # Deterministic acceptance tests are read-only: repair the app, never the test.
+    test_files = [f for f in project_files if is_test_file(f) and not is_generated_test(f)]
+    entry_path = pick_entry_path(project_files)
     queue: list[dict] = []
 
     if "requirements.txt" in project_files and any(m in logs for m in PIP_RESOLVE_MARKERS):
@@ -221,18 +229,37 @@ def build_fix_queue(project_name: str, test_logs: str) -> list[dict]:
     for rel in extra[:4]:
         queue.append({"path": rel, "purpose": "Fix the failing import/traceback in this file"})
 
-    for tf in (test_files or ["tests/test_main.py"])[:1]:
+    for tf in test_files[:1]:
         queue.append(
             {"path": tf, "purpose": "Fix test imports, fixtures and assertions so pytest collects and passes"}
         )
-    queue.append({"path": "src/main.py", "purpose": "Fix application code so the failing tests pass"})
+    if "test_acceptance_spec" in raw and entry_path:
+        queue.append(
+            {
+                "path": entry_path,
+                "purpose": "Make the CLI satisfy the deterministic acceptance tests "
+                "(help, exit codes, persistence, documented commands)",
+            }
+        )
+    queue.append(
+        {
+            "path": entry_path or "src/main.py",
+            "purpose": "Fix application code so the failing tests pass",
+        }
+    )
 
-    seen: set[str] = set()
-    deduped = []
+    seen: dict[str, dict] = {}
+    deduped: list[dict] = []
     for item in queue:
-        if item["path"] not in seen:
-            seen.add(item["path"])
-            deduped.append(item)
+        existing = seen.get(item["path"])
+        if existing is None:
+            entry = {"path": item["path"], "purpose": item["purpose"]}
+            seen[item["path"]] = entry
+            deduped.append(entry)
+        elif item["purpose"] and item["purpose"] not in existing["purpose"]:
+            # Keep the acceptance-specific instruction when the same file is
+            # also named by a traceback/dependency heuristic.
+            existing["purpose"] = (existing["purpose"] + "; " + item["purpose"])[:500]
     return deduped
 
 
@@ -456,6 +483,23 @@ def tester_node(state: CodingState) -> CodingState:
                 state["files"] = files
             except Exception as e:
                 _log(state, f"Test write failed: {e}")
+
+    # Deterministic acceptance tests derived from the task spec (CLI tasks only).
+    # They drive the real CLI in a temp dir and are read-only: when one fails the
+    # fix queue targets the entry point, never this file.
+    if settings.acceptance_tests:
+        spec = parse_cli_spec(state["task"], project_files)
+        if spec is not None:
+            try:
+                content = render_acceptance_tests(spec)
+                write_file(state["project_name"], spec.test_path, content)
+                files = dict(state.get("files") or {})
+                files[spec.test_path] = content
+                state["files"] = files
+                names = ", ".join(c.name for c in spec.commands)
+                _log(state, f"Wrote {spec.test_path} from the spec (commands: {names})")
+            except Exception as e:
+                _log(state, f"Acceptance test generation failed: {e}")
 
     # Cheap static gate before spending a sandbox run: a test that contradicts the
     # source API cannot even be collected, so repair it with an exact message.

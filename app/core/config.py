@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     sandbox_cache_dir: Path = Path(".sandbox-cache")
     sandbox_install_with_network: bool = True  # deps are installed in a separate phase
     sandbox_allow_network: bool = False  # the test phase itself has no network
+    # Deterministic acceptance tests parsed from the task spec (CLI tasks only)
+    acceptance_tests: bool = True
+    acceptance_test_timeout: int = 30
     llm_num_ctx: int = 8192
     llm_num_predict: int = 4096
     llm_request_timeout: int = 1200  # seconds; bounds pathological generations

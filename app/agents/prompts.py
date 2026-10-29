@@ -50,6 +50,10 @@ Rules:
   use pytest + fastapi.testclient, cover happy + edge cases
 - If test file: reference ONLY names listed in the public API above, with exactly the listed
   parameters. Never invent constants, functions, attributes or keyword arguments.
+- If test file: never assume collection/storage order unless the spec states it; sort by id before
+  comparing, or compare as a set.
+- If test file: after setup commands, call capsys.readouterr() to discard their output before
+  asserting on captured output.
 """
 
 REVIEWER_PROMPT = """You are a strict code reviewer for Python.

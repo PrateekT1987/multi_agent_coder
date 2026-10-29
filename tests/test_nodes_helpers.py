@@ -153,10 +153,10 @@ class TestBuildFixQueue:
         queue = build_fix_queue("demo", logs)
         assert [f["path"] for f in queue] == ["tests/test_main.py", "src/main.py"]
 
-    def test_missing_project_files_uses_defaults(self, monkeypatch):
+    def test_missing_project_files_uses_entry_default(self, monkeypatch):
         monkeypatch.setattr("app.agents.nodes.list_files", lambda name: [])
         queue = build_fix_queue("whatever", "ModuleNotFoundError: No module named 'fastapi'")
-        assert [f["path"] for f in queue] == ["tests/test_main.py", "src/main.py"]
+        assert [f["path"] for f in queue] == ["src/main.py"]
 
 
 class _FakeLLM:
