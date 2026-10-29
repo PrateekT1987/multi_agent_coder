@@ -32,6 +32,8 @@ Architecture: {architecture}
 Plan: {plan}
 File to create: {file_path}
 Purpose: {purpose}
+Public API of existing source modules (authoritative):
+{api_summary}
 Existing files: {existing_files}
 Context: {context}
 
@@ -44,18 +46,23 @@ Rules:
   uvicorn>=0.30, pydantic>=2.7, sqlalchemy>=2.0, pytest>=8.0, httpx>=0.27.
   Never invent version numbers that do not exist. Use python-dotenv, not dotenv.
 - Import every name you use in the file (no undefined symbols)
-- If test file, import app code as `from src.main import app` (project root is on pythonpath),
+- If test file: import app code as `from src.main import app` (project root is on pythonpath),
   use pytest + fastapi.testclient, cover happy + edge cases
+- If test file: reference ONLY names listed in the public API above, with exactly the listed
+  parameters. Never invent constants, functions, attributes or keyword arguments.
 """
 
 REVIEWER_PROMPT = """You are a strict code reviewer for Python.
 File: {file_path}
+Public API of source modules:
+{api_summary}
 Content:
 {content}
 
 Check: syntax, valid imports (every imported name exists in stdlib/deps), security (no eval, no hardcoded
 secrets), type hints, error handling, FastAPI best practices, PEP8. For requirements.txt, check that every
 pinned version is a real, installable version (prefer >= with current versions).
+If this is a test file, every imported name, attribute and call signature must match the public API above.
 
 Output ONLY JSON:
 {{

@@ -9,6 +9,14 @@ from app.agents.prompts import CODER_PROMPT, PLANNER_PROMPT, REVIEWER_PROMPT, TE
 from app.core.config import settings
 from app.core.llm import get_llm
 from app.graph.state import CodingState
+from app.tools.coherence import (
+    api_summary,
+    build_coherence_queue,
+    check_project,
+    check_source_file,
+    check_test_file,
+    format_issues,
+)
 from app.tools.file_tools import get_all_files_content, list_files, write_file
 from app.tools.rag import retrieve_context
 from app.tools.sandbox import run_in_sandbox
@@ -280,6 +288,7 @@ def coder_node(state: CodingState) -> CodingState:
         plan="\n".join(state.get("plan") or []),
         file_path=next_file["path"],
         purpose=next_file.get("purpose", ""),
+        api_summary=api_summary(state["project_name"]) or "(no source modules yet)",
         existing_files=existing[:4000],
         context=(state.get("context") or "")[:2000],
     )
@@ -332,19 +341,38 @@ def reviewer_node(state: CodingState) -> CodingState:
         state["review_feedback"] = "APPROVE - no file"
         return state
 
-    llm = get_llm(temperature=0.1, json_mode=True, num_predict=2048)
-    prompt = REVIEWER_PROMPT.format(file_path=current["path"], content=current["content"][:8000])
-    data = parse_json_output(safe_invoke(llm, prompt))
     path = current["path"]
+    content = current["content"]
 
-    if not data:
-        # Fail closed: an unavailable/unparseable reviewer must never approve.
-        _log(state, f"Review {path}: reviewer unavailable (no parseable verdict) - failing closed")
-        passed = False
-        feedback = "REVISE: reviewer produced no parseable verdict"
+    # Deterministic gate: no LLM call when the file provably contradicts the
+    # source API or uses a name it never imports.
+    if is_test_file(path):
+        issues = check_test_file(state.get("project_name") or "", path, content)
+    elif path.endswith(".py"):
+        issues = check_source_file(path, content)
     else:
-        passed = bool(data.get("passed", False))
-        feedback = str(data.get("feedback") or ("APPROVE" if passed else "REVISE (no detail)"))
+        issues = []
+    if issues:
+        passed = False
+        feedback = "REVISE: " + "; ".join(issue.message for issue in issues[:3])
+        _log(state, f"Review {path}: static coherence failed - {issues[0].message[:140]}")
+    else:
+        llm = get_llm(temperature=0.1, json_mode=True, num_predict=2048)
+        prompt = REVIEWER_PROMPT.format(
+            file_path=path,
+            content=content[:8000],
+            api_summary=api_summary(state.get("project_name") or "") or "(none)",
+        )
+        data = parse_json_output(safe_invoke(llm, prompt))
+
+        if not data:
+            # Fail closed: an unavailable/unparseable reviewer must never approve.
+            _log(state, f"Review {path}: reviewer unavailable (no parseable verdict) - failing closed")
+            passed = False
+            feedback = "REVISE: reviewer produced no parseable verdict"
+        else:
+            passed = bool(data.get("passed", False))
+            feedback = str(data.get("feedback") or ("APPROVE" if passed else "REVISE (no detail)"))
 
     # Deterministic guard: the small model ships a nonexistent "dotenv" package
     # even when the prompt explicitly forbids it; catch it without an LLM round.
@@ -373,6 +401,24 @@ def reviewer_node(state: CodingState) -> CodingState:
         state["status"] = "coding"
     else:
         state["status"] = "testing"
+    return state
+
+
+def _record_failure(state: CodingState, logs: str, queue: list[dict] | None = None) -> CodingState:
+    """Shared failure path for sandbox failures and static pre-flight failures."""
+    state["test_results"] = logs
+    state["tests_passed"] = False
+    if state.get("fix_attempts", 0) + 1 < settings.max_iterations:
+        attempts = state.get("fix_attempts", 0) + 1
+        state["fix_attempts"] = attempts
+        state["status"] = "coding"
+        state["review_feedback"] = f"Fix tests: {logs[:1000]}"
+        state["review_passed"] = False
+        state["fix_queue"] = queue or build_fix_queue(state["project_name"], logs)
+        _log(state, f"Queued fixes (attempt {attempts}): {[f['path'] for f in state['fix_queue']]}")
+    else:
+        state["fix_attempts"] = state.get("fix_attempts", 0) + 1
+        state["status"] = "failed"
     return state
 
 
@@ -411,6 +457,18 @@ def tester_node(state: CodingState) -> CodingState:
             except Exception as e:
                 _log(state, f"Test write failed: {e}")
 
+    # Cheap static gate before spending a sandbox run: a test that contradicts the
+    # source API cannot even be collected, so repair it with an exact message.
+    issues = check_project(state["project_name"])
+    if issues:
+        details = format_issues(issues)
+        _log(state, f"Pre-flight coherence: {len(issues)} issue(s) - skipping sandbox")
+        return _record_failure(
+            state,
+            f"Static coherence check failed:\n{details}",
+            queue=build_coherence_queue(issues),
+        )
+
     run_cmd = sanitize_run_command(str(data.get("run_command") or "pytest -v"))
     result = run_in_sandbox(state["project_name"], run_cmd, compile_gate=True)
     state["test_results"] = result["logs"]
@@ -426,15 +484,6 @@ def tester_node(state: CodingState) -> CodingState:
     if result["success"]:
         state["status"] = "done"
         state["fix_queue"] = []
-    elif state.get("fix_attempts", 0) + 1 < settings.max_iterations:
-        attempts = state.get("fix_attempts", 0) + 1
-        state["fix_attempts"] = attempts
-        state["status"] = "coding"
-        state["review_feedback"] = f"Fix tests: {result['logs'][:1000]}"
-        state["review_passed"] = False
-        state["fix_queue"] = build_fix_queue(state["project_name"], result["logs"])
-        _log(state, f"Queued fixes (attempt {attempts}): {[f['path'] for f in state['fix_queue']]}")
     else:
-        state["fix_attempts"] = state.get("fix_attempts", 0) + 1
-        state["status"] = "failed"
+        return _record_failure(state, result["logs"])
     return state

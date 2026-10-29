@@ -7,6 +7,9 @@ Optimized for new projects: Planner -> RAG -> Coder -> Reviewer -> Tester loop.
 - **JSON-mode for 3B model** - mitigates weak tool-calling
 - **Sandboxed execution** - every `pytest` run happens in an ephemeral Docker container, no host pollution
 - **Self-repair loop** - test failures are mapped to concrete files (requirements/tests/src) and re-coded
+- **Test/source coherence** - the coder and reviewer see the real public API of the source modules, and
+  deterministic AST checks (undefined names, missing imports/attributes, call arity, `mock.patch` targets)
+  reject contradictory tests before a sandbox run, so repairs get exact messages instead of a traceback
 - **Observable** - streamed SSE events per node (planner, coder, reviewer, tester)
 
 ## Quick Start (docker compose)
@@ -114,7 +117,7 @@ Qwen 3B needs constrained outputs: we use json mode + Pydantic validation.
 Done: API-key auth + rate/concurrency admission control, request caps, fail-closed review,
 compile gate, terminal SSE status contract, sandbox isolation (non-root, offline tests,
 caps/pids/memory limits), 404-without-creation reads, single dependency source, non-root
-image, CI.
+image, CI, static test/source coherence gate.
 
 Remaining:
 - [ ] Durable runs: checkpointing, job queue and cancellation across restarts
