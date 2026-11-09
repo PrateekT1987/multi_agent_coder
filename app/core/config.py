@@ -34,6 +34,11 @@ class Settings(BaseSettings):
     # Deterministic acceptance tests parsed from the task spec (CLI tasks only)
     acceptance_tests: bool = True
     acceptance_test_timeout: int = 30
+    # Engineering skills distilled from addyosmani/agent-skills and static gates
+    skills_enabled: bool = True
+    skills_max_chars: int = 2000
+    skills_card_chars: int = 700
+    static_gates: bool = True
     llm_num_ctx: int = 8192
     llm_num_predict: int = 4096
     llm_request_timeout: int = 1200  # seconds; bounds pathological generations

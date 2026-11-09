@@ -9,6 +9,7 @@ from app.agents.prompts import CODER_PROMPT, PLANNER_PROMPT, REVIEWER_PROMPT, TE
 from app.core.config import settings
 from app.core.llm import get_llm
 from app.graph.state import CodingState
+from app.skills import SkillContext, render_skills, select_skills
 from app.tools.acceptance import (
     is_generated_test,
     parse_cli_spec,
@@ -24,6 +25,7 @@ from app.tools.coherence import (
     format_issues,
 )
 from app.tools.file_tools import get_all_files_content, list_files, write_file
+from app.tools.gates import build_gate_queue, check_project_gates, check_security
 from app.tools.rag import retrieve_context
 from app.tools.sandbox import run_in_sandbox
 
@@ -179,6 +181,21 @@ def normalize_requirements(content: str) -> str:
     return re.sub(r"(?m)^([A-Za-z0-9][A-Za-z0-9._-]*(?:\[[^\]]+\])?)==", r"\1>=", content)
 
 
+def _merge_queue(*queues: list[dict]) -> list[dict]:
+    """Merge repair queues by path, appending purposes instead of dropping them."""
+    merged: dict[str, dict] = {}
+    order: list[str] = []
+    for queue in queues:
+        for item in queue:
+            existing = merged.get(item["path"])
+            if existing is None:
+                merged[item["path"]] = {"path": item["path"], "purpose": item["purpose"]}
+                order.append(item["path"])
+            elif item["purpose"] and item["purpose"] not in existing["purpose"]:
+                existing["purpose"] = (existing["purpose"] + "; " + item["purpose"])[:500]
+    return [merged[path] for path in order]
+
+
 def build_fix_queue(project_name: str, test_logs: str) -> list[dict]:
     """Map sandbox failure output to the files the coder should repair."""
     logs = (test_logs or "").lower()
@@ -248,24 +265,13 @@ def build_fix_queue(project_name: str, test_logs: str) -> list[dict]:
         }
     )
 
-    seen: dict[str, dict] = {}
-    deduped: list[dict] = []
-    for item in queue:
-        existing = seen.get(item["path"])
-        if existing is None:
-            entry = {"path": item["path"], "purpose": item["purpose"]}
-            seen[item["path"]] = entry
-            deduped.append(entry)
-        elif item["purpose"] and item["purpose"] not in existing["purpose"]:
-            # Keep the acceptance-specific instruction when the same file is
-            # also named by a traceback/dependency heuristic.
-            existing["purpose"] = (existing["purpose"] + "; " + item["purpose"])[:500]
-    return deduped
+    return _merge_queue(queue)
 
 
 def planner_node(state: CodingState) -> CodingState:
     llm = get_llm(temperature=0.1, json_mode=True, num_predict=2048)
-    prompt = PLANNER_PROMPT.format(task=state["task"])
+    skill_ids = select_skills(SkillContext(node="planner", task=state["task"]))
+    prompt = PLANNER_PROMPT.format(task=state["task"], skills=render_skills(skill_ids))
     data = parse_json_output(safe_invoke(llm, prompt))
 
     state["plan"] = _clean_plan(data.get("plan"), state["task"])
@@ -273,7 +279,11 @@ def planner_node(state: CodingState) -> CodingState:
     state["file_manifest"] = _clean_manifest(data.get("file_manifest"))
     state["status"] = "scaffolding"
     state["iteration"] = 0
-    _log(state, f"Plan: {state['architecture']} | {len(state['file_manifest'])} files")
+    _log(
+        state,
+        f"Plan: {state['architecture']} | {len(state['file_manifest'])} files"
+        f" | skills: {', '.join(skill_ids)}",
+    )
     return state
 
 
@@ -308,6 +318,9 @@ def coder_node(state: CodingState) -> CodingState:
             state["status"] = "reviewing"
             return state
 
+    skill_ids = select_skills(SkillContext(node="coder", task=state["task"], file_path=next_file["path"]))
+    if skill_ids:
+        _log(state, f"Skills {next_file['path']}: {', '.join(skill_ids)}")
     existing = get_all_files_content(state["project_name"])
     prompt = CODER_PROMPT.format(
         task=state["task"],
@@ -316,6 +329,7 @@ def coder_node(state: CodingState) -> CodingState:
         file_path=next_file["path"],
         purpose=next_file.get("purpose", ""),
         api_summary=api_summary(state["project_name"]) or "(no source modules yet)",
+        skills=render_skills(skill_ids),
         existing_files=existing[:4000],
         context=(state.get("context") or "")[:2000],
     )
@@ -371,24 +385,30 @@ def reviewer_node(state: CodingState) -> CodingState:
     path = current["path"]
     content = current["content"]
 
-    # Deterministic gate: no LLM call when the file provably contradicts the
-    # source API or uses a name it never imports.
+    # Deterministic gates: no LLM call when the file provably contradicts the
+    # source API, uses a name it never imports, or trips a security rule.
+    skill_ids = select_skills(SkillContext(node="reviewer", task=state.get("task") or "", file_path=path))
+    if skill_ids:
+        _log(state, f"Skills {path}: {', '.join(skill_ids)}")
     if is_test_file(path):
         issues = check_test_file(state.get("project_name") or "", path, content)
     elif path.endswith(".py"):
         issues = check_source_file(path, content)
+        if settings.static_gates:
+            issues = [*issues, *check_security(path, content)]
     else:
         issues = []
     if issues:
         passed = False
         feedback = "REVISE: " + "; ".join(issue.message for issue in issues[:3])
-        _log(state, f"Review {path}: static coherence failed - {issues[0].message[:140]}")
+        _log(state, f"Review {path}: static gate failed - {issues[0].message[:140]}")
     else:
         llm = get_llm(temperature=0.1, json_mode=True, num_predict=2048)
         prompt = REVIEWER_PROMPT.format(
             file_path=path,
             content=content[:8000],
             api_summary=api_summary(state.get("project_name") or "") or "(none)",
+            skills=render_skills(skill_ids),
         )
         data = parse_json_output(safe_invoke(llm, prompt))
 
@@ -453,7 +473,20 @@ def tester_node(state: CodingState) -> CodingState:
     llm = get_llm(temperature=0.2, json_mode=True, num_predict=1536)
     files_summary = "\n".join(f"{k}: {len(v)} chars" for k, v in (state.get("files") or {}).items())
 
-    prompt = TESTER_PROMPT.format(files=files_summary, task=state["task"])
+    skill_ids = select_skills(
+        SkillContext(
+            node="tester",
+            task=state["task"],
+            repairing=state.get("fix_attempts", 0) > 0,
+        )
+    )
+    if skill_ids:
+        _log(state, f"Skills tester: {', '.join(skill_ids)}")
+    prompt = TESTER_PROMPT.format(
+        files=files_summary,
+        task=state["task"],
+        skills=render_skills(skill_ids),
+    )
     data = parse_json_output(safe_invoke(llm, prompt))
 
     project_files = list_files(state["project_name"])
@@ -501,17 +534,20 @@ def tester_node(state: CodingState) -> CodingState:
             except Exception as e:
                 _log(state, f"Acceptance test generation failed: {e}")
 
-    # Cheap static gate before spending a sandbox run: a test that contradicts the
-    # source API cannot even be collected, so repair it with an exact message.
-    issues = check_project(state["project_name"])
+    # Cheap static gates before spending a sandbox run: a test that contradicts
+    # the source API cannot even be collected, and a security or definition-of-done
+    # finding would fail the review anyway.
+    coherence_issues = check_project(state["project_name"])
+    gate_issues = check_project_gates(state["project_name"], state["task"], state.get("file_manifest") or [])
+    issues = [*coherence_issues, *gate_issues]
     if issues:
         details = format_issues(issues)
-        _log(state, f"Pre-flight coherence: {len(issues)} issue(s) - skipping sandbox")
-        return _record_failure(
-            state,
-            f"Static coherence check failed:\n{details}",
-            queue=build_coherence_queue(issues),
+        _log(state, f"Pre-flight gates: {len(issues)} issue(s) - skipping sandbox")
+        queue = _merge_queue(
+            build_coherence_queue(coherence_issues),
+            build_gate_queue(gate_issues),
         )
+        return _record_failure(state, f"Static gates failed:\n{details}", queue=queue)
 
     run_cmd = sanitize_run_command(str(data.get("run_command") or "pytest -v"))
     result = run_in_sandbox(state["project_name"], run_cmd, compile_gate=True)

@@ -16,6 +16,12 @@ Optimized for new projects: Planner -> RAG -> Coder -> Reviewer -> Tester loop.
   and the add/list/done/remove lifecycle. The file is read-only - a failure always targets the app
 - **Test design gate** - tests that define no `test_*`, assert nothing, only assert constants, or never
   import the project are rejected before the sandbox
+- **Engineering skills** - distilled cards from `addyosmani/agent-skills` (spec, planning, constraints,
+  incremental delivery, API design, TDD, review, security, debugging, CI) are routed deterministically
+  per node and file, then rendered into the prompt within a hard character budget
+- **Static quality gates** - a deterministic security pass (`eval`/`exec`, shell execution, unsafe
+  deserialization, unsafe YAML, disabled TLS, hardcoded secrets) and a definition-of-done pass
+  (tests, README/commands, Dockerfile, dependencies, entry point, no TODO markers) queue exact repairs
 - **Observable** - streamed SSE events per node (planner, coder, reviewer, tester)
 
 ## Quick Start (docker compose)
@@ -59,6 +65,31 @@ OPENROUTER_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free' >> .env
 ```
 
 See `.env.example` for all knobs (`MAX_ITERATIONS`, `FILE_REVISE_LIMIT`, `LLM_REQUEST_TIMEOUT`, ...).
+
+## Engineering skills and static gates
+The pipeline vendors 10 engineering skills from
+[`addyosmani/agent-skills`](https://github.com/addyosmani/agent-skills) at a pinned commit
+(see `app/skills/vendored/UPSTREAM.md`, MIT licence kept alongside). The full `SKILL.md`
+files are provenance only; runtime loads the compact cards in `app/skills/cards/`.
+
+- `app/skills/router.py` maps `(node, task, file path, repairing)` to skill ids with a pure
+  function - no model chooses a skill and no upstream hook is executed.
+- `app/skills/registry.py` renders selected cards into `{skills}` placeholders in the planner,
+  coder, reviewer and tester prompts. `SKILLS_MAX_CHARS` caps the total and
+  `SKILLS_CARD_CHARS` caps each card; `SKILLS_ENABLED=false` disables the feature.
+- `app/tools/gates.py` runs a security AST pass and a definition-of-done pass before the
+  sandbox. Findings name the file and the fix, queue that file for repair, and never touch
+  the read-only acceptance tests. `STATIC_GATES=false` disables the pass.
+
+```bash
+SKILLS_ENABLED=true
+SKILLS_MAX_CHARS=2000
+SKILLS_CARD_CHARS=700
+STATIC_GATES=true
+```
+
+Regeneration is explicit: re-vendor the pinned files, rebuild the cards, then run
+`pytest tests/test_skills.py tests/test_gates.py`. The vendored tree is never imported.
 
 ## API
 All endpoints except `/health` require the `X-API-Key` header (keys from `API_KEYS`).
@@ -123,7 +154,8 @@ Qwen 3B needs constrained outputs: we use json mode + Pydantic validation.
 Done: API-key auth + rate/concurrency admission control, request caps, fail-closed review,
 compile gate, terminal SSE status contract, sandbox isolation (non-root, offline tests,
 caps/pids/memory limits), 404-without-creation reads, single dependency source, non-root
-image, CI, static test/source coherence gate, deterministic CLI acceptance tests, test design gate.
+image, CI, static test/source coherence gate, deterministic CLI acceptance tests, test design gate,
+deterministic engineering-skill routing, security and definition-of-done gates.
 
 Remaining:
 - [ ] Durable runs: checkpointing, job queue and cancellation across restarts

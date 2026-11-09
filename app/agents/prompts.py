@@ -2,6 +2,8 @@
 
 PLANNER_PROMPT = """You are a senior software architect for GREENFIELD projects.
 Task: {task}
+Engineering skill guidance:
+{skills}
 
 Output ONLY valid JSON with this schema:
 {{
@@ -34,6 +36,8 @@ File to create: {file_path}
 Purpose: {purpose}
 Public API of existing source modules (authoritative):
 {api_summary}
+Engineering skill guidance (apply while writing this file):
+{skills}
 Existing files: {existing_files}
 Context: {context}
 
@@ -60,6 +64,8 @@ REVIEWER_PROMPT = """You are a strict code reviewer for Python.
 File: {file_path}
 Public API of source modules:
 {api_summary}
+Engineering skill guidance (apply the review axes):
+{skills}
 Content:
 {content}
 
@@ -80,6 +86,8 @@ If passed=false, give precise fix.
 TESTER_PROMPT = """You are a QA engineer. Greenfield project.
 Project files: {files}
 Task: {task}
+Engineering skill guidance:
+{skills}
 
 Generate pytest file if missing, else analyze.
 

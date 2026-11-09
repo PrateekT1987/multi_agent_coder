@@ -66,8 +66,8 @@ def test_tester_preflight_skips_sandbox_and_queues_the_test(project, monkeypatch
     assert out["fix_attempts"] == 1
     assert out["fix_queue"][0]["path"] == "tests/test_main.py"
     assert "NOPE" in out["fix_queue"][0]["purpose"]
-    assert "Static coherence" in out["test_results"]
-    assert any("Pre-flight coherence" in line for line in out["logs"])
+    assert "Static gates" in out["test_results"]
+    assert any("Pre-flight gates" in line for line in out["logs"])
 
 
 def test_tester_preflight_stops_after_the_repair_budget(project, monkeypatch):
@@ -92,7 +92,7 @@ def test_reviewer_rejects_api_mismatch_without_an_llm_call(project, monkeypatch)
 
     assert out["review_passed"] is False
     assert "NOPE" in out["review_feedback"]
-    assert any("static coherence" in line for line in out["logs"])
+    assert any("static gate" in line for line in out["logs"])
 
 
 def test_reviewer_still_uses_the_llm_for_coherent_tests(project, monkeypatch):
@@ -141,6 +141,20 @@ CLI_TASK = (
 
 
 def test_tester_writes_acceptance_tests_from_the_spec(project, monkeypatch):
+    # A complete-enough project so the definition-of-done gate does not block
+    # the run before the acceptance tests are exercised.
+    file_tools.write_file(
+        "demo",
+        "src/main.py",
+        "TASKS_FILE = 'tasks.json'\n\n"
+        "def main(argv=None):\n    return 0\n\n"
+        "if __name__ == '__main__':\n    main()\n",
+    )
+    file_tools.write_file(
+        "demo",
+        "tests/test_main.py",
+        "from src.main import TASKS_FILE\n\ndef test_tasks_file():\n    assert TASKS_FILE\n",
+    )
     monkeypatch.setattr(nodes, "get_llm", lambda **kwargs: FakeLLM({}))
     monkeypatch.setattr(
         nodes,
