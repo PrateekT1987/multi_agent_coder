@@ -351,7 +351,7 @@ def test_agensi_listing_assets_and_copy():
     assert len(example) >= 700
     assert "**Request:**" in example and "**Result:**" in example
 
-    compatibility = section("## Compatibility note", "## Pricing")
+    compatibility = section("## Compatibility note", "## Categories")
     assert "Requires Docker." in compatibility
 
     permissions = section("## Permissions review", "## Limitations and FAQ")

@@ -190,10 +190,6 @@ keys, or external accounts are needed. The skills follow the SKILL.md folder
 format used by Claude Code, Cursor, Copilot, Codex, OpenCode, and other agents
 that discover `.agents/skills` or a skills directory.
 
-## Pricing
-
-Free
-
 ## Categories
 
 1. Agents & Orchestration
