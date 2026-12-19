@@ -183,12 +183,12 @@ Include tests, a README, a requirements file, and a Dockerfile."
 
 ## Compatibility note
 
-Requires Python 3.10 or newer. Requires Docker for sandboxed test runs; all
-static checks, guidance, acceptance generation, repair routing, and local data
-profiling work without it. No third-party Python packages, API keys, or
-external accounts are needed. The skills follow the SKILL.md folder format used
-by Claude Code, Cursor, Copilot, Codex, OpenCode, and other agents that discover
-`.agents/skills` or a skills directory.
+Requires Docker. Docker is used for sandboxed test runs; all static checks,
+guidance, acceptance generation, repair routing, and local data profiling work
+without it. Requires Python 3.10 or newer. No third-party Python packages, API
+keys, or external accounts are needed. The skills follow the SKILL.md folder
+format used by Claude Code, Cursor, Copilot, Codex, OpenCode, and other agents
+that discover `.agents/skills` or a skills directory.
 
 ## Pricing
 

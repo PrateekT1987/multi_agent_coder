@@ -3,7 +3,9 @@
 The engineering cards in `agentic-delivery-toolkit/cards/` and the duplicated
 cards in stage `references/` directories are distilled from the Addy Osmani
 agent-skills project at commit `301b02b12bff98e4688e6984af6556802322bbde`
-(MIT). See `LICENSE-addyosmani-agent-skills` in this directory.
+(MIT). The full MIT license text is in `LICENSE-addyosmani-agent-skills` in this
+directory, with copies alongside each derived skill and attribution notes in
+`agentic-delivery-toolkit/UPSTREAM.md` and `agentic-delivery-toolkit/cards/UPSTREAM.md`.
 
 The deterministic scripts are standalone ports of the tools in this repository:
 `app/skills/router.py`, `app/skills/registry.py`, `app/tools/gates.py`,

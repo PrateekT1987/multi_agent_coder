@@ -242,6 +242,30 @@ def test_packager_builds_deterministic_clean_zip(tmp_path):
             assert not (info.external_attr >> 16) & 0o111
 
 
+def test_packager_ships_mit_attribution_inside_skills_tree(tmp_path):
+    data, names = packager.archive_bytes(SKILLS_DIR)
+    assert data
+    required = {
+        "skills/UPSTREAM.md",
+        "skills/LICENSE-addyosmani-agent-skills",
+        "skills/agentic-delivery-toolkit/UPSTREAM.md",
+        "skills/agentic-delivery-toolkit/LICENSE-agent-skills.txt",
+    }
+    assert required <= set(names)
+    archive_path = tmp_path / "package.zip"
+    archive_path.write_bytes(data)
+    with zipfile.ZipFile(archive_path) as archive:
+        license_text = archive.read("skills/LICENSE-addyosmani-agent-skills").decode("utf-8")
+        upstream = archive.read("skills/UPSTREAM.md").decode("utf-8")
+        toolkit_upstream = archive.read("skills/agentic-delivery-toolkit/UPSTREAM.md").decode("utf-8")
+    assert "MIT License" in license_text
+    assert "Copyright (c) 2025 Addy Osmani" in license_text
+    assert "Permission is hereby granted" in license_text
+    assert "Addy Osmani" in upstream and "301b02b12bff98e4688e6984af6556802322bbde" in upstream
+    assert "MIT License" in toolkit_upstream
+    assert "LICENSE-agent-skills.txt" in toolkit_upstream
+
+
 def test_packager_rejects_symlink_and_executable_files(tmp_path):
     source = tmp_path / "skills"
     (source / "demo-skill").mkdir(parents=True)
@@ -328,7 +352,7 @@ def test_agensi_listing_assets_and_copy():
     assert "**Request:**" in example and "**Result:**" in example
 
     compatibility = section("## Compatibility note", "## Pricing")
-    assert "Requires Docker for sandboxed test runs" in compatibility
+    assert "Requires Docker." in compatibility
 
     permissions = section("## Permissions review", "## Limitations and FAQ")
     for required in ("Docker", "Network access", "Reads files", "Writes files", "profile_data.py"):
