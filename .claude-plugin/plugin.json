@@ -1,0 +1,9 @@
+{
+  "name": "multi-agent-coder",
+  "description": "Portable skills and deterministic tools for building agentic products end to end: data discovery, spec/plan, incremental implementation, review, quality gates, acceptance tests, sandboxed verification, and delivery.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Prateek Thambad",
+    "email": "thambadp@gmail.com"
+  }
+}

@@ -91,6 +91,27 @@ STATIC_GATES=true
 Regeneration is explicit: re-vendor the pinned files, rebuild the cards, then run
 `pytest tests/test_skills.py tests/test_gates.py`. The vendored tree is never imported.
 
+## Installable agent skills (Claude Code, Cursor, Copilot, others)
+The same skills, prompts, workflows, and deterministic tools are packaged as
+portable Agent Skills under `skills/`, covering the end-to-end job from data
+discovery through delivery. Install them into any agent's native skill folder:
+
+```bash
+python scripts/install_skills.py --agent claude --scope user
+python scripts/install_skills.py --agent cursor --scope project --project /path/to/repo
+python scripts/install_skills.py --agent copilot --scope project --project /path/to/repo
+python scripts/install_skills.py --agent generic --scope user
+```
+
+The repository root is also a Claude Code plugin (`claude --plugin-dir .`).
+The suite includes `multi-agent-coder` (orchestrator), `discover-data-sources`,
+`spec-and-plan`, `implement-incrementally`, `review-and-harden`,
+`verify-and-repair`, `deliver-result`, and `agentic-delivery-toolkit` (stdlib-only
+scripts for routing, coherence, security/DoD gates, CLI acceptance tests,
+repair queues, data profiling, Docker sandbox runs, and unified validation).
+See [SKILLS.md](SKILLS.md) for the full installation matrix, workflow, tool
+reference, and safety contract.
+
 ## API
 All endpoints except `/health` require the `X-API-Key` header (keys from `API_KEYS`).
 Without configured keys the run endpoints return `503` (secure by default).
@@ -139,8 +160,9 @@ is root-equivalent. Run the stack on a host you trust, or front the socket with 
 ```bash
 uv sync                 # single dependency source: pyproject.toml + uv.lock
 uv run pytest           # unit tests (no LLM, Docker or Qdrant needed)
-uv run ruff check app tests
-uv run ruff format app tests
+uv run ruff check app tests skills scripts
+uv run ruff format --check app tests skills scripts
+uv run pytest tests/test_skills_package.py
 ```
 
 CI (`.github/workflows/ci.yml`) runs lint, format check and the full test suite on every
