@@ -1,6 +1,19 @@
 ---
 name: deliver-result
 description: "Prepare and verify the final deliverable of an agent-built product: README with real commands, Dockerfile when needed, dependency declarations, entry point, .env.example without secrets, CI guidance, and a delivery report. Use when implementation passes tests, when asked to package or hand off a result, or before committing/pushing the finished product."
+license: MIT
+version: 0.1.0
+tags:
+  - delivery
+  - documentation
+  - docker
+  - ci-cd
+  - handoff
+use_cases:
+  - Package a verified product for handoff or deployment
+  - Write a README, delivery report, and project checklist
+  - Verify .env.example, Dockerfile, dependencies, and entry points
+  - Run final definition-of-done checks before release
 ---
 
 # Deliver Result

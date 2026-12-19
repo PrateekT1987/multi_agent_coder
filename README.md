@@ -69,7 +69,7 @@ See `.env.example` for all knobs (`MAX_ITERATIONS`, `FILE_REVISE_LIMIT`, `LLM_RE
 
 ## Engineering skills and static gates
 The pipeline vendors 10 engineering skills from
-[`addyosmani/agent-skills`](https://github.com/addyosmani/agent-skills) at a pinned commit
+the Addy Osmani agent-skills project at a pinned commit
 (see `app/skills/vendored/UPSTREAM.md`, MIT licence kept alongside). The full `SKILL.md`
 files are provenance only; runtime loads the compact cards in `app/skills/cards/`.
 

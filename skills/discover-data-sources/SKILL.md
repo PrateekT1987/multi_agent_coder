@@ -1,6 +1,19 @@
 ---
 name: discover-data-sources
 description: "Find, evaluate, verify, profile, and document the data sources an agentic product needs. Use when a task requires datasets, open data, APIs, CSV/JSON/JSONL files, seed data, or when deciding where data should come from, how it is licensed, how it is accessed, what its schema is, and what fallback applies. Also use before planning any product that depends on real-world data."
+license: MIT
+version: 0.1.0
+tags:
+  - data-discovery
+  - data-profiling
+  - open-data
+  - provenance
+  - licensing
+use_cases:
+  - Find and verify datasets, APIs, or files for a new product
+  - Profile CSV, TSV, JSON, JSONL, or text data sources
+  - Document source licensing, schema, freshness, and fallback plans
+  - Decide that no external data is required
 ---
 
 # Discover Data Sources
@@ -22,8 +35,7 @@ API behavior.
    environment (or note the blocker). Check terms/license, authentication,
    rate limits, size, schema, and sample content. Never claim a source works
    without a response or file check.
-4. **Profile local or remote data.** Run from this skill's directory (or prefix
-   the script with the installed skill path):
+4. **Profile local or remote data.** Run the standalone profiler script:
    ```bash
    python scripts/profile_data.py --source <path-or-url> --sample 5 --json
    ```

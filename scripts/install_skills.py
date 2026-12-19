@@ -38,22 +38,73 @@ SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store")
 
 
-def parse_frontmatter(text: str) -> dict[str, str]:
-    """Parse simple YAML frontmatter (single-line scalars, quoted or plain)."""
+def _unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        return value[1:-1]
+    return value
+
+
+def _parse_inline_list(value: str) -> list[str]:
+    inner = value.strip()[1:-1].strip()
+    if not inner:
+        return []
+    items: list[str] = []
+    current: list[str] = []
+    quote = ""
+    for char in inner:
+        if quote:
+            current.append(char)
+            if char == quote:
+                quote = ""
+        elif char in {"'", '"'}:
+            quote = char
+            current.append(char)
+        elif char == ",":
+            items.append(_unquote("".join(current)))
+            current = []
+        else:
+            current.append(char)
+    if current:
+        items.append(_unquote("".join(current)))
+    return [item for item in items if item]
+
+
+def parse_frontmatter(text: str) -> dict[str, object]:
+    """Parse simple YAML frontmatter: scalar fields and block or inline lists."""
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return {}
-    data: dict[str, str] = {}
-    for line in lines[1:]:
+    data: dict[str, object] = {}
+    index = 1
+    while index < len(lines):
+        line = lines[index]
+        index += 1
         if line.strip() == "---":
             break
         if not line.strip() or line.lstrip().startswith("#") or ":" not in line:
             continue
         key, _, value = line.partition(":")
+        key = key.strip()
         value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-            value = value[1:-1]
-        data[key.strip()] = value
+        if value.startswith("[") and value.endswith("]"):
+            data[key] = _parse_inline_list(value)
+        elif value:
+            data[key] = _unquote(value)
+        else:
+            items: list[str] = []
+            while index < len(lines):
+                child = lines[index]
+                stripped = child.strip()
+                if not stripped:
+                    index += 1
+                    continue
+                if stripped.startswith("- "):
+                    items.append(_unquote(stripped[2:]))
+                    index += 1
+                    continue
+                break
+            data[key] = items if items else ""
     return data
 
 
@@ -80,8 +131,18 @@ def validate_skill(skill_dir: Path) -> list[str]:
         errors.append(f"{name}: frontmatter name {meta['name']!r} must match directory name")
     if not meta.get("description"):
         errors.append(f"{name}: SKILL.md frontmatter is missing description")
-    elif len(meta["description"]) > 1024:
-        errors.append(f"{name}: description exceeds 1024 characters")
+    elif not isinstance(meta["description"], str) or len(meta["description"]) > 1024:
+        errors.append(f"{name}: description must be a string of at most 1024 characters")
+    for field in ("license", "version"):
+        value = meta.get(field)
+        if not isinstance(value, str) or not value.strip():
+            errors.append(f"{name}: SKILL.md frontmatter is missing {field}")
+    for field, maximum in (("tags", 10), ("use_cases", 8)):
+        value = meta.get(field)
+        if not isinstance(value, list) or not value:
+            errors.append(f"{name}: SKILL.md frontmatter must include a non-empty {field} list")
+        elif len(value) > maximum:
+            errors.append(f"{name}: {field} exceeds {maximum} items")
     return errors
 
 

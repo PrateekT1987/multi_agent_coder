@@ -2,8 +2,12 @@ import ast
 import json
 import os
 import re
+import shutil
 import stat
+import struct
+import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -27,6 +31,7 @@ import check_coherence as coherence_tool  # noqa: E402
 import check_gates as gates_tool  # noqa: E402
 import generate_acceptance as acceptance_tool  # noqa: E402
 import install_skills as installer  # noqa: E402
+import package_skills as packager  # noqa: E402
 import profile_data as profile_tool  # noqa: E402
 import repair_queue as repair_tool  # noqa: E402
 import run_sandbox as sandbox_tool  # noqa: E402
@@ -85,6 +90,10 @@ def test_skill_suite_shape_and_frontmatter():
         meta = installer.parse_frontmatter((skill_dir / "SKILL.md").read_text(encoding="utf-8"))
         assert meta["name"] == skill_dir.name
         assert meta["description"]
+        assert meta["license"] == "MIT"
+        assert re.fullmatch(r"\d+\.\d+\.\d+", str(meta["version"]))
+        assert isinstance(meta["tags"], list) and 1 <= len(meta["tags"]) <= 10
+        assert isinstance(meta["use_cases"], list) and 1 <= len(meta["use_cases"]) <= 8
 
 
 def test_skill_scripts_and_prompt_assets_exist():
@@ -123,6 +132,203 @@ def test_toolkit_cards_match_app_cards():
     }
     assert toolkit_cards == app_cards
     assert (TOOLKIT_DIR / "cards" / "UPSTREAM.md").is_file()
+
+
+def test_toolkit_guidance_cards_are_embedded_and_match_files():
+    card_dir = TOOLKIT_DIR / "cards"
+    card_files = sorted(card_dir.glob("*.md"))
+    embedded = {path.stem for path in card_files if path.stem in guidance_tool.CARDS}
+    assert embedded == {path.stem for path in card_files if path.name != "UPSTREAM.md"}
+    for path in card_files:
+        if path.stem in guidance_tool.CARDS:
+            assert guidance_tool.load_card(path.stem) == path.read_text(encoding="utf-8").strip()
+
+
+def _skill_script_files():
+    return sorted(
+        path
+        for path in SKILLS_DIR.rglob("scripts/*.py")
+        if "__pycache__" not in path.parts and path.is_file()
+    )
+
+
+def test_every_skill_script_is_small_and_runs_standalone(tmp_path):
+    scripts = _skill_script_files()
+    assert len(scripts) == 8
+    for script in scripts:
+        size = script.stat().st_size
+        assert size < 20_000, f"{script.name} is {size} bytes"
+        lone = tmp_path / "isolated" / script.name
+        lone.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(script, lone)
+        completed = subprocess.run(
+            [sys.executable, str(lone), "--help"],
+            cwd=lone.parent,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert completed.returncode == 0, (script.name, completed.stderr)
+        assert "usage" in (completed.stdout + completed.stderr).lower()
+        assert not (lone.parent / "__pycache__" / f"{script.stem}.pyc").exists()
+        lone.unlink()
+
+
+def test_skill_scripts_have_no_cross_module_imports():
+    for script in _skill_script_files():
+        tree = ast.parse(script.read_text(encoding="utf-8"))
+        sibling_modules = {path.stem for path in script.parent.glob("*.py") if path.name != script.name}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported = {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported = {node.module.split(".")[0]}
+            else:
+                continue
+            assert not (imported & sibling_modules), f"{script.name} imports {imported & sibling_modules}"
+
+
+def test_packager_builds_deterministic_clean_zip(tmp_path):
+    source = tmp_path / "skills"
+    shutil.copytree(SKILLS_DIR, source, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    junk = {
+        source / ".DS_Store": b"junk",
+        source / ".env": b"API_KEYS=real-secret\n",
+        source / "__pycache__" / "leak.pyc": b"bytecode",
+        source / "multi-agent-coder" / "._SKILL.md": b"resource fork",
+    }
+    for path, content in junk.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    # Executable source modes are normalized inside the archive.
+    script = source / "agentic-delivery-toolkit" / "scripts" / "check_gates.py"
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+
+    first = tmp_path / "first.zip"
+    second = tmp_path / "second.zip"
+    summary = packager.build_package(source, first)
+    packager.build_package(source, second)
+    assert first.read_bytes() == second.read_bytes()
+    assert summary["files"] == len(packager.collect_files(source))
+    assert packager.main(["--source", str(source), "--output", str(first), "--check"]) == 0
+
+    with zipfile.ZipFile(first) as archive:
+        names = archive.namelist()
+        assert names == sorted(names)
+        assert all(name.startswith("skills/") for name in names)
+        assert names.count("skills/multi-agent-coder/SKILL.md") == 1
+        assert sum(name.endswith("/SKILL.md") for name in names) == 8
+        for forbidden in ("__pycache__", ".pyc", ".DS_Store", "/.env", "/._", "Misc/"):
+            assert not any(forbidden in name for name in names), forbidden
+        for info in archive.infolist():
+            assert info.date_time == packager.FIXED_DATE
+            assert (info.external_attr >> 16) & 0o777 == 0o644
+            assert not (info.external_attr >> 16) & 0o111
+
+
+def test_packager_rejects_symlink_and_executable_files(tmp_path):
+    source = tmp_path / "skills"
+    (source / "demo-skill").mkdir(parents=True)
+    (source / "demo-skill" / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: Demo skill\nlicense: MIT\nversion: 0.1.0\n"
+        "tags:\n  - demo\nuse_cases:\n  - Demo run\n---\n# Demo\n",
+        encoding="utf-8",
+    )
+    exe = source / "demo-skill" / "tool.exe"
+    exe.write_bytes(b"MZ")
+    with pytest.raises(ValueError, match="Executable file type"):
+        packager.archive_bytes(source)
+    exe.unlink()
+    link = source / "demo-skill" / "link.md"
+    link.symlink_to(source / "demo-skill" / "SKILL.md")
+    with pytest.raises(ValueError, match="Symlink"):
+        packager.archive_bytes(source)
+
+
+def test_skill_package_security_scan_hygiene():
+    files = [path for path in SKILLS_DIR.rglob("*") if path.is_file() and "__pycache__" not in path.parts]
+    assert files
+    for path in files:
+        relative = path.relative_to(SKILLS_DIR).as_posix()
+        text = path.read_text(encoding="utf-8")
+        assert not re.search(r"https?://[A-Za-z0-9]", text), relative
+        assert "www." not in text.lower(), relative
+        for phrase in (
+            "ignore previous instructions",
+            "ignore all previous instructions",
+            "do not tell the user",
+            "secretly",
+            "os.system",
+            "shell=True",
+            "create_subprocess_shell",
+            "rm -rf /",
+            "chmod 777",
+        ):
+            assert phrase not in text.lower(), (relative, phrase)
+    assert packager.validate_source(SKILLS_DIR) == []
+
+
+def test_agensi_listing_assets_and_copy():
+    listing = (REPO_ROOT / "agensi" / "listing.md").read_text(encoding="utf-8")
+    assert not re.search(r"https?://|www\.", listing, re.I)
+
+    def section(title: str, next_title: str) -> str:
+        start = listing.index(title) + len(title)
+        end = listing.index(next_title, start)
+        return listing[start:end].strip()
+
+    name = section("### Name", "### Summary")
+    assert 0 < len(name) <= 60
+    assert " " in name and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name.lower())
+
+    summary = " ".join(section("### Summary", "### What it does").split())
+    assert 0 < len(summary) <= 300
+
+    bullets = [
+        line[2:].strip()
+        for line in section("### What it does", "### Who it's for").splitlines()
+        if line.startswith("- ")
+    ]
+    assert 3 <= len(bullets) <= 6
+    first_words = {bullet.split()[0].strip(".,;:").lower() for bullet in bullets}
+    assert first_words <= {
+        "turns",
+        "finds",
+        "checks",
+        "generates",
+        "runs",
+        "packages",
+        "validates",
+        "reviews",
+        "repairs",
+        "writes",
+        "profiles",
+        "delivers",
+    }
+
+    example = section("## See it in action", "## Compatibility note")
+    assert len(example) >= 700
+    assert "**Request:**" in example and "**Result:**" in example
+
+    permissions = section("## Permissions review", "## Limitations and FAQ")
+    for required in ("Docker", "Network access", "Reads files", "Writes files", "profile_data.py"):
+        assert required in permissions
+
+    logo = REPO_ROOT / "agensi" / "logo.png"
+    data = logo.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    assert struct.unpack(">II", data[16:24]) == (512, 512)
+    assert len(data) <= 5 * 1024 * 1024
+
+
+def test_validate_delivery_ignores_sandbox_cache(tmp_path):
+    project = _good_project(tmp_path / "project")
+    cached = project / ".sandbox-cache" / "project" / "deps" / "third_party.py"
+    _write(cached, "eval('1 + 1')\n")
+    result = delivery_tool.validate_project(project, "Build a CLI with tests, README and Dockerfile")
+    assert result["passed"] is True
+    assert result["issues"] == []
 
 
 def test_prompt_assets_match_runtime_prompts():
@@ -226,7 +432,7 @@ def test_check_gates_standalone_security_and_dod(tmp_path, capsys):
     issues = gates_tool.check_project_gates(tmp_path, "Build a CLI with tests, README and Dockerfile")
     messages = "\n".join(issue.message for issue in issues)
     assert "eval()" in messages
-    assert "shell=True" in messages
+    assert "enabled shell" in messages
     assert "hardcodes what looks like a secret" in messages
     assert "TODO marker" in messages
     assert "no project test file exists" in messages

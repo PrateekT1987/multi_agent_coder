@@ -1,14 +1,28 @@
 ---
 name: agentic-delivery-toolkit
 description: "Deterministic, stdlib-only tools packaged from multi_agent_coder for building agentic products: skill routing/rendering, security and definition-of-done gates, test/source coherence checks, CLI acceptance-test generation, repair-queue mapping, data profiling, isolated Docker sandbox test runs, and unified delivery validation. Use when you need exact quality checks rather than model judgment."
+license: MIT
+version: 0.1.0
+tags:
+  - cli-tools
+  - static-analysis
+  - quality-gates
+  - acceptance-testing
+  - docker-sandbox
+use_cases:
+  - Run deterministic skill routing and guidance rendering
+  - Check test/source coherence and security gates from the command line
+  - Generate read-only CLI acceptance tests
+  - Run sandboxed tests and build repair queues
 ---
 
 # Agentic Delivery Toolkit
 
 These scripts are the executable side of the skill suite. They are pure Python
-standard library (except `run_sandbox.py`, which invokes the `docker` CLI) so
-they work in any agent's environment. Run them from any working directory; each
-takes `--project <dir>` and emits JSON with `--json`.
+standard library (except `run_sandbox.py`, which invokes the `docker` CLI) and
+each script is self-contained, so it can be written to a temporary file and run
+from any working directory. Each takes `--project <dir>` and emits JSON with
+`--json`.
 
 ## Scripts
 
@@ -25,8 +39,8 @@ takes `--project <dir>` and emits JSON with `--json`.
 
 ## Quick commands
 
-Run these from this toolkit skill's directory (or prefix paths with the
-installed skill directory):
+Run these with the toolkit skill's script files (agents that deliver files
+on demand can fetch one script at a time and run it as a temporary file):
 
 ```bash
 # 1. Guidance for a workflow step

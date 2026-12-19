@@ -1,7 +1,7 @@
 # Installable agent skills
 
 This repository packages its workflows, prompts, engineering-skill cards, and
-deterministic tools as a portable [Agent Skills](https://agentskills.io) suite.
+deterministic tools as a portable Agent Skills suite.
 The same `skills/` tree installs into Claude Code, Cursor, GitHub Copilot, and
 any other agent that discovers `SKILL.md` folders under `.agents/skills`.
 
@@ -177,9 +177,8 @@ blocker (for example Docker unavailable). Every tool supports `--json`.
 
 ## Provenance and maintenance
 
-- The 10 engineering cards are distilled from
-  [`addyosmani/agent-skills`](https://github.com/addyosmani/agent-skills) at
-  commit `301b02b12bff98e4688e6984af6556802322bbde` (MIT). See
+- The 10 engineering cards are distilled from the Addy Osmani agent-skills
+  project at commit `301b02b12bff98e4688e6984af6556802322bbde` (MIT). See
   `skills/UPSTREAM.md` and the `LICENSE-agent-skills.txt` files in the relevant
   skill directories.
 - The upstream vendored snapshot under `app/skills/vendored/` remains
@@ -194,3 +193,19 @@ uv run pytest tests/test_skills_package.py
 uv run ruff check app tests skills scripts
 uv run ruff format --check app tests skills scripts
 ```
+
+## Packaging for a skill marketplace
+
+Build the upload archive with the deterministic packager:
+
+```bash
+python scripts/package_skills.py
+python scripts/package_skills.py --check --json
+```
+
+The output is `dist/multi-agent-coder-skills.zip`, containing only the clean
+`skills/` tree with sorted entries, fixed timestamps, normalized non-executable
+modes, and no caches, secrets, hidden files, symlinks, or bundled dependencies.
+Every script stays below 20 KB and runs standalone from a temporary file without
+reading sibling package files. Listing copy and the 512 x 512 logo live in
+`agensi/listing.md` and `agensi/logo.png`.

@@ -30,8 +30,8 @@ Flags: `--project`, `--task`, `--manifest FILE`, `--security-only`,
 
 JSON shape: `{"passed": bool, "issues": [{file, message, related}], "repair_queue": [{path, purpose}]}`.
 
-Security rules: `eval`/`exec`, `os.system`/`os.popen`, shell subprocesses,
-`create_subprocess_shell`, `pickle`/`marshal` loads, unsafe YAML loads,
+Security rules: dynamic code execution, direct OS command invocation, shell subprocesses,
+async shell subprocess helpers, `pickle`/`marshal` loads, unsafe YAML loads,
 `verify=False`, `tempfile.mktemp`, and hardcoded secret-like string constants.
 
 Definition of done: model tests exist when requested, README exists with enough

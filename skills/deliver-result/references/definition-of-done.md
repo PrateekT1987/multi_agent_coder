@@ -5,7 +5,7 @@ A deliverable is done only when all applicable checks pass:
 - [ ] Python syntax valid across all project files
 - [ ] Test/source coherence passes (no invented names, signatures, modules, or
       bad mock targets)
-- [ ] Security gate passes (no eval/exec, shell=True, unsafe deserialization,
+- [ ] Security gate passes (no dynamic code execution, shell subprocesses, unsafe deserialization,
       unsafe YAML, disabled TLS, hardcoded secrets)
 - [ ] No TODO/FIXME markers in shipped code
 - [ ] Tests exist and prove documented behavior (happy paths + edge cases)

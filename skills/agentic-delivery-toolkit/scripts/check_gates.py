@@ -17,13 +17,127 @@ import sys
 import tokenize
 from pathlib import Path
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+ACCEPTANCE_TEST_PATH = "tests/test_acceptance_spec.py"
+IGNORED_DIRS = {
+    "__pycache__",
+    ".sandbox-cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".git",
+    ".mypy_cache",
+    ".venv",
+    "node_modules",
+}
+ENTRY_CANDIDATES = ("src/main.py", "main.py", "src/cli.py", "cli.py", "src/__main__.py", "app/main.py")
+CLI_MARKERS = ("command-line", "command line", "cli", "argparse", "console script")
 
-from _project import list_files, load_manifest, project_root, read_file  # noqa: E402
-from check_coherence import Issue, is_test_path  # noqa: E402
-from generate_acceptance import is_generated_test, parse_cli_spec, pick_entry_path  # noqa: E402
+
+def project_root(project: str | Path) -> Path:
+    root = Path(project).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"Project directory does not exist: {root}")
+    return root
+
+
+def list_files(project: str | Path) -> list[str]:
+    root = project_root(project)
+    files: list[str] = []
+    for path in root.rglob("*"):
+        if path.is_file():
+            rel = path.relative_to(root)
+            if not any(part in IGNORED_DIRS for part in rel.parts):
+                files.append(rel.as_posix())
+    return sorted(files)
+
+
+def read_file(project: str | Path, relative_path: str) -> str:
+    root = project_root(project)
+    path = (root / relative_path).resolve()
+    if path != root and root not in path.parents:
+        raise ValueError(f"Path traversal blocked: {relative_path}")
+    if not path.is_file():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def load_manifest(path: str | None) -> list[dict]:
+    if not path:
+        return []
+    data = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        data = data.get("file_manifest", [])
+    if not isinstance(data, list):
+        return []
+    out: list[dict] = []
+    for item in data:
+        if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
+            out.append({"path": item["path"].strip(), "purpose": str(item.get("purpose", ""))})
+        elif isinstance(item, str) and item.strip():
+            out.append({"path": item.strip(), "purpose": ""})
+    return out
+
+
+class Issue:
+    def __init__(self, test_file: str, message: str, related: tuple[str, ...] = ()):
+        self.test_file = test_file
+        self.message = message
+        self.related = related
+
+    def to_dict(self) -> dict:
+        return {"file": self.test_file, "message": self.message, "related": list(self.related)}
+
+
+def is_test_path(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1].lower()
+    return (
+        (path.startswith("tests/") and name.endswith(".py"))
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+    )
+
+
+def is_generated_test(path: str) -> bool:
+    return path.replace("\\", "/").endswith(ACCEPTANCE_TEST_PATH)
+
+
+def pick_entry_path(project_files: list[str]) -> str | None:
+    existing = set(project_files)
+    return next((path for path in ENTRY_CANDIDATES if path in existing), None)
+
+
+def _documented_commands(task: str, files: list[str]) -> list[str]:
+    text = (task or "").lower()
+    if not any(marker in text for marker in CLI_MARKERS) or pick_entry_path(files) is None:
+        return []
+    match = re.search(r"(?is)\bcommands?\s*:\s*(.+?)(?:\.\s|\.$|$)", task)
+    if not match:
+        return []
+    parts: list[str] = []
+    depth = 0
+    current: list[str] = []
+    for char in match.group(1):
+        if char in "<[":
+            depth += 1
+        elif char in ">]":
+            depth = max(0, depth - 1)
+        if char == "," and depth == 0:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    parts.append("".join(current))
+    names = []
+    for segment in parts:
+        tokens = segment.split()
+        if tokens:
+            name = re.sub(r"[^a-z0-9_-]", "", tokens[0].lower())
+            if name:
+                names.append(name)
+    return names if len(names) >= 2 else []
+
 
 SECRET_NAME_RE = re.compile(r"(?i)(api_?key|secret|token|password|passwd|pwd|private_?key)")
 SECRET_PLACEHOLDERS = (
@@ -84,16 +198,21 @@ def _call_issues(node: ast.Call) -> list[str]:
 
     if name in {"eval", "exec"}:
         problems.append(f"uses {name}(), which executes arbitrary code")
-    if name in {"os.system", "os.popen"}:
-        problems.append(f"uses {name}(), which runs a shell command")
-    if name == "asyncio.create_subprocess_shell":
-        problems.append("uses create_subprocess_shell, which runs a shell command")
+    if (
+        isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "os"
+        and node.func.attr in {"system", "popen"}
+    ):
+        problems.append(f"uses os.{node.func.attr}(), which runs a shell command")
+    if name.startswith("asyncio.create_subprocess_") and not name.endswith("exec"):
+        problems.append("uses an async shell subprocess API, which runs a shell command")
     if (
         name.startswith(("subprocess.", "asyncio.subprocess."))
         and short in SHELL_FUNCS
         and _constant(_keyword(node, "shell")) is True
     ):
-        problems.append("runs a subprocess with shell=True, which allows command injection")
+        problems.append("runs a subprocess with an enabled shell, which allows command injection")
     if name in UNSAFE_DESERIALIZERS:
         problems.append(f"deserializes untrusted data with {name}()")
     if name in {"yaml.load", "yaml.unsafe_load"} and (
@@ -243,14 +362,10 @@ def check_definition_of_done(
                 Issue("README.md", "README.md is too thin to document usage; add commands and examples")
             )
         else:
-            spec = parse_cli_spec(task, files)
-            if spec is not None:
+            commands = _documented_commands(task, files)
+            if commands:
                 lowered = readme.lower()
-                missing = [
-                    command.name
-                    for command in spec.commands
-                    if not re.search(rf"\b{re.escape(command.name.lower())}\b", lowered)
-                ]
+                missing = [name for name in commands if not re.search(rf"\b{re.escape(name)}\b", lowered)]
                 if missing:
                     issues.append(
                         Issue(

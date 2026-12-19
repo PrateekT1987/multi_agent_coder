@@ -1,5 +1,5 @@
 Treat the quality bar as a contract that cannot be lowered to get green:
-- Floor: no secrets or tokens in code, no eval/exec, no shell=True, inputs
+- Floor: no secrets or tokens in code, no dynamic code execution, no shell subprocesses, inputs
   validated at the boundary, errors handled, tests prove behavior, docs
   match the real interface.
 - Prefer explicit limits (file size, dependencies, status codes, timeouts);

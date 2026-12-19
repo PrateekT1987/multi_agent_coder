@@ -1,6 +1,19 @@
 ---
 name: multi-agent-coder
 description: "End-to-end workflow for building and delivering agentic software products: discover and validate data sources, write a spec and file plan, implement in thin slices, review and harden, verify with deterministic gates and CLI acceptance tests in an isolated sandbox, repair root causes, and deliver a documented runnable result. Use when asked to build a new app, CLI, API, service, or agentic product from a task description, especially when the job includes finding data, generating code and tests, quality gates, or a final deliverable."
+license: MIT
+version: 0.1.0
+tags:
+  - agentic-coding
+  - multi-agent
+  - software-delivery
+  - workflow-orchestration
+  - quality-gates
+use_cases:
+  - Build a new app, CLI, API, or agentic product from a task description
+  - Coordinate data discovery, planning, implementation, review, verification, and delivery
+  - Run deterministic acceptance tests and isolated sandbox checks before shipping
+  - Repair failing projects and prepare a documented final deliverable
 ---
 
 # Multi-Agent Coder
@@ -24,8 +37,10 @@ Load and follow the matching skill for each phase:
 | 6. Deliver | `deliver-result` | README, run instructions, final validation report |
 | Tools | `agentic-delivery-toolkit` | Stdlib-only scripts for routing, gates, coherence, acceptance, sandbox, repair queue, data profiling |
 
-If a skill is not installed yet, read the sibling `skills/<name>/SKILL.md` from
-this repository or install the suite with `scripts/install_skills.py`.
+All seven specialist skills ship in this pack. When your agent exposes skills by
+name, load the matching skill; otherwise read the sibling `<name>/SKILL.md`
+file from the pack. Each deterministic script is standalone, so it can be run
+directly with Python without installing dependencies.
 
 ## Workflow
 

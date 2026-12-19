@@ -14,13 +14,68 @@ import re
 import sys
 from pathlib import Path
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+ACCEPTANCE_TEST_PATH = "tests/test_acceptance_spec.py"
+IGNORED_DIRS = {
+    "__pycache__",
+    ".sandbox-cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".git",
+    ".mypy_cache",
+    ".venv",
+    "node_modules",
+}
+ENTRY_CANDIDATES = (
+    "src/main.py",
+    "main.py",
+    "src/cli.py",
+    "cli.py",
+    "src/__main__.py",
+    "app/main.py",
+)
 
-from _project import list_files, project_root  # noqa: E402
-from check_coherence import is_test_path  # noqa: E402
-from generate_acceptance import is_generated_test, pick_entry_path  # noqa: E402
+
+def project_root(project: str | Path) -> Path:
+    """Resolve a project directory and refuse paths that are not directories."""
+    root = Path(project).expanduser().resolve()
+    if not root.exists():
+        raise ValueError(f"Project directory does not exist: {root}")
+    if not root.is_dir():
+        raise ValueError(f"Project path is not a directory: {root}")
+    return root
+
+
+def list_files(project: str | Path) -> list[str]:
+    """Return sorted project-relative file paths, skipping caches and VCS dirs."""
+    root = project_root(project)
+    files: list[str] = []
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root)
+        if any(part in IGNORED_DIRS for part in rel.parts):
+            continue
+        files.append(rel.as_posix())
+    return sorted(files)
+
+
+def is_test_path(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1].lower()
+    return (
+        (path.startswith("tests/") and name.endswith(".py"))
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+    )
+
+
+def is_generated_test(path: str) -> bool:
+    return path.replace("\\", "/").endswith(ACCEPTANCE_TEST_PATH)
+
+
+def pick_entry_path(project_files: list[str]) -> str | None:
+    existing = set(project_files)
+    return next((path for path in ENTRY_CANDIDATES if path in existing), None)
+
 
 PIP_RESOLVE_MARKERS = (
     "no matching distribution",

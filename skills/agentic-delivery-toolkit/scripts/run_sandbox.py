@@ -34,9 +34,9 @@ DEFAULT_CPUS = "1.0"
 DEFAULT_PIDS = 256
 
 CLEANUP = (
-    "find /ws -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null; "
-    "rm -rf /ws/.pytest_cache /ws/.coverage 2>/dev/null; "
-    "rm -f /ws/*.db /ws/*.sqlite /ws/*.sqlite3 2>/dev/null"
+    "find . -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null; "
+    "rm -rf .pytest_cache .coverage 2>/dev/null; "
+    "rm -f ./*.db ./*.sqlite ./*.sqlite3 2>/dev/null"
 )
 
 

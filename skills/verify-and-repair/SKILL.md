@@ -1,6 +1,19 @@
 ---
 name: verify-and-repair
 description: "Verify an agent-built project with syntax checks, test/source coherence, security and definition-of-done gates, deterministic CLI acceptance tests, and isolated Docker sandbox test runs, then map failures to exact repairs. Use after implementation, when tests fail or are missing, before declaring work done, or when asked to debug and repair a failing project."
+license: MIT
+version: 0.1.0
+tags:
+  - testing
+  - debugging
+  - verification
+  - sandbox
+  - acceptance-tests
+use_cases:
+  - Verify an agent-built project with static gates and tests
+  - Generate deterministic CLI acceptance tests from a task spec
+  - Run tests inside an isolated Docker sandbox
+  - Map test failures to exact repair targets
 ---
 
 # Verify and Repair

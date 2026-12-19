@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic coherence checks between tests and source modules.
-
-Ported from ``multi_agent_coder``'s ``app/tools/coherence.py`` so tests can be
-checked before running pytest. It catches invented names, wrong signatures,
-missing modules, bad mock targets, undefined globals and test files that prove
-nothing - all from the real AST, without a model call.
-"""
+"""Deterministic AST checks that tests match the real source modules."""
 
 from __future__ import annotations
 
@@ -19,16 +13,19 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-
-from _project import list_files, project_root, read_file  # noqa: E402
-from generate_acceptance import is_generated_test  # noqa: E402
-
 SOURCE_ROOTS = ("src", "app")
 MAX_SUMMARY_CHARS = 1400
-
+ACCEPTANCE_TEST_PATH = "tests/test_acceptance_spec.py"
+IGNORED_DIRS = {
+    "__pycache__",
+    ".sandbox-cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".git",
+    ".mypy_cache",
+    ".venv",
+    "node_modules",
+}
 IMPLICIT_GLOBALS = {
     "__name__",
     "__file__",
@@ -40,6 +37,37 @@ IMPLICIT_GLOBALS = {
     "__annotations__",
 }
 KNOWN_GLOBALS = frozenset(dir(builtins)) | IMPLICIT_GLOBALS
+
+
+def project_root(project: str | Path) -> Path:
+    root = Path(project).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"Project directory does not exist: {root}")
+    return root
+
+
+def list_files(project: str | Path) -> list[str]:
+    root = project_root(project)
+    return sorted(
+        rel.as_posix()
+        for path in root.rglob("*")
+        if path.is_file()
+        for rel in [path.relative_to(root)]
+        if not any(part in IGNORED_DIRS for part in rel.parts)
+    )
+
+
+def read_file(project: str | Path, relative_path: str) -> str:
+    root = project_root(project)
+    path = (root / relative_path).resolve()
+    if path != root and root not in path.parents:
+        raise ValueError(f"Path traversal blocked: {relative_path}")
+    if not path.is_file():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
 
 
 @dataclass(frozen=True)
@@ -83,8 +111,11 @@ def is_test_path(path: str) -> bool:
     )
 
 
+def is_generated_test(path: str) -> bool:
+    return path.replace("\\", "/").endswith(ACCEPTANCE_TEST_PATH)
+
+
 def module_name(path: str) -> str:
-    """``src/main.py`` -> ``src.main``; ``src/__init__.py`` -> ``src``."""
     parts = path.removesuffix(".py").split("/")
     if parts[-1] == "__init__":
         parts = parts[:-1]
@@ -94,13 +125,12 @@ def module_name(path: str) -> str:
 def _signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> Signature:
     args = node.args
     positional = tuple(a.arg for a in [*args.posonlyargs, *args.args])
-    required = len(positional) - len(args.defaults)
     required_kw = frozenset(
         a.arg for a, default in zip(args.kwonlyargs, args.kw_defaults, strict=True) if default is None
     )
     return Signature(
         positional=positional,
-        required=required,
+        required=len(positional) - len(args.defaults),
         keywords=frozenset(a.arg for a in args.kwonlyargs),
         required_keywords=required_kw,
         varargs=args.vararg is not None,
@@ -123,26 +153,19 @@ def _collect_module(name: str, path: str, tree: ast.Module) -> Module:
                 and not child.name.startswith("_")
             ]
         elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    mod.names.add(target.id)
+            mod.names.update(t.id for t in node.targets if isinstance(t, ast.Name))
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             mod.names.add(node.target.id)
         elif isinstance(node, ast.Import):
-            for alias in node.names:
-                mod.names.add(alias.asname or alias.name.split(".")[0])
+            mod.names.update(a.asname or a.name.split(".")[0] for a in node.names)
         elif isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                if alias.name != "*":
-                    mod.names.add(alias.asname or alias.name)
-        elif isinstance(node, ast.TypeAlias):
-            if isinstance(node.name, ast.Name):
-                mod.names.add(node.name.id)
+            mod.names.update(a.asname or a.name for a in node.names if a.name != "*")
+        elif isinstance(node, ast.TypeAlias) and isinstance(node.name, ast.Name):
+            mod.names.add(node.name.id)
     return mod
 
 
 def scan_project(project: str | Path) -> dict[str, Module]:
-    """Index every non-test Python module in the project. Unparseable files are skipped."""
     root = project_root(project)
     modules: dict[str, Module] = {}
     for path in list_files(root):
@@ -152,15 +175,13 @@ def scan_project(project: str | Path) -> dict[str, Module]:
             tree = ast.parse(read_file(root, path))
         except (SyntaxError, ValueError):
             continue
-        name = module_name(path)
-        modules[name] = _collect_module(name, path, tree)
+        modules[module_name(path)] = _collect_module(module_name(path), path, tree)
     return modules
 
 
 def _short(names: set[str], limit: int = 8) -> str:
     ordered = sorted(n for n in names if not n.startswith("_"))
-    shown = ", ".join(ordered[:limit])
-    return shown + (", ..." if len(ordered) > limit else "")
+    return ", ".join(ordered[:limit]) + (", ..." if len(ordered) > limit else "")
 
 
 def _suggest(name: str, candidates: set[str]) -> str:
@@ -169,10 +190,8 @@ def _suggest(name: str, candidates: set[str]) -> str:
 
 
 def api_summary(project: str | Path) -> str:
-    """Compact public API listing used in coder/reviewer prompts."""
-    root = project_root(project)
     lines: list[str] = []
-    for mod in scan_project(root).values():
+    for mod in scan_project(project).values():
         if mod.name.split(".")[0] not in SOURCE_ROOTS:
             continue
         parts: list[str] = []
@@ -189,13 +208,11 @@ def api_summary(project: str | Path) -> str:
                 params += ", **kwargs"
             parts.append(f"def {fn}({params})")
         for cls, methods in mod.classes.items():
-            if cls.startswith("_"):
-                continue
-            parts.append(f"class {cls} [{', '.join(methods[:6])}]")
+            if not cls.startswith("_"):
+                parts.append(f"class {cls} [{', '.join(methods[:6])}]")
         if parts:
             lines.append(f"{mod.path}: " + "; ".join(parts))
-    text = "\n".join(lines)
-    return text[:MAX_SUMMARY_CHARS]
+    return "\n".join(lines)[:MAX_SUMMARY_CHARS]
 
 
 def _module_bindings(tree: ast.AST, modules: dict[str, Module]) -> dict[str, Module]:
@@ -214,9 +231,7 @@ def _module_bindings(tree: ast.AST, modules: dict[str, Module]) -> dict[str, Mod
 
 
 def _check_call(call: ast.Call, sig: Signature, label: str) -> str | None:
-    if any(isinstance(a, ast.Starred) for a in call.args):
-        return None
-    if any(k.arg is None for k in call.keywords):
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
         return None
     positional = len(call.args)
     kwargs = {k.arg for k in call.keywords if k.arg}
@@ -233,8 +248,7 @@ def _check_call(call: ast.Call, sig: Signature, label: str) -> str | None:
     if covered < sig.required and not sig.varargs:
         return f"calls {label} with too few arguments (needs {sig.required})"
     if not sig.required_keywords.issubset(kwargs):
-        missing = sorted(sig.required_keywords - kwargs)
-        return f"calls {label} without required keyword(s) {missing}"
+        return f"calls {label} without required keyword(s) {sorted(sig.required_keywords - kwargs)}"
     return None
 
 
@@ -247,7 +261,6 @@ def _check_imports(
 ) -> list[Issue]:
     issues: list[Issue] = []
     imports: dict[str, tuple[Module, str]] = {}
-
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
             mod = modules.get(node.module)
@@ -256,7 +269,7 @@ def _check_imports(
                 if submodules and all(submodules):
                     continue
                 if strict and node.module.split(".")[0] in SOURCE_ROOTS:
-                    issues.append(Issue(test_path, f"imports from missing module {node.module!r}", ()))
+                    issues.append(Issue(test_path, f"imports missing module {node.module!r}", ()))
                 continue
             for alias in node.names:
                 if alias.name == "*":
@@ -272,7 +285,6 @@ def _check_imports(
                     )
                 else:
                     imports[alias.asname or alias.name] = (mod, alias.name)
-
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             mod = bound.get(node.value.id)
@@ -280,7 +292,7 @@ def _check_imports(
                 issues.append(
                     Issue(
                         test_path,
-                        f"accesses {node.value.id}.{node.attr}, but {mod.name!r} does not define it "
+                        f"accesses {node.value.id}.{node.attr}; {mod.name!r} does not define it "
                         f"(available: {_short(mod.names)}){_suggest(node.attr, mod.names)}",
                         (mod.path,),
                     )
@@ -290,18 +302,15 @@ def _check_imports(
             if isinstance(func, ast.Name) and func.id in imports:
                 mod, name = imports[func.id]
                 sig = mod.functions.get(name)
-                if sig is not None:
-                    problem = _check_call(node, sig, name)
-                    if problem:
-                        issues.append(Issue(test_path, problem, (mod.path,)))
+                if sig is not None and (problem := _check_call(node, sig, name)):
+                    issues.append(Issue(test_path, problem, (mod.path,)))
             elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
                 mod = bound.get(func.value.id)
-                if mod is not None:
-                    sig = mod.functions.get(func.attr)
-                    if sig is not None:
-                        problem = _check_call(node, sig, f"{func.value.id}.{func.attr}")
-                        if problem:
-                            issues.append(Issue(test_path, problem, (mod.path,)))
+                sig = mod.functions.get(func.attr) if mod is not None else None
+                if mod is not None and sig is not None:
+                    label = f"{func.value.id}.{func.attr}"
+                    if problem := _check_call(node, sig, label):
+                        issues.append(Issue(test_path, problem, (mod.path,)))
     return issues
 
 
@@ -331,16 +340,15 @@ def _check_patch_targets(
             ):
                 targets.append((bound[first.id], second.value, second.value))
         for mod, attr, label in targets:
-            if attr in mod.names:
-                continue
-            issues.append(
-                Issue(
-                    test_path,
-                    f"patches {label!r}, but {mod.name!r} does not define {attr!r} "
-                    f"(available: {_short(mod.names)}){_suggest(attr, mod.names)}",
-                    (mod.path,),
+            if attr not in mod.names:
+                issues.append(
+                    Issue(
+                        test_path,
+                        f"patches {label!r}, but {mod.name!r} does not define {attr!r} "
+                        f"(available: {_short(mod.names)}){_suggest(attr, mod.names)}",
+                        (mod.path,),
+                    )
                 )
-            )
     return issues
 
 
@@ -350,9 +358,9 @@ def _undefined_globals(source: str, filename: str) -> list[str]:
     except SyntaxError:
         return []
     defined = {
-        sym.get_name()
-        for sym in top.get_symbols()
-        if sym.is_assigned() or sym.is_imported() or sym.is_parameter() or sym.is_namespace()
+        s.get_name()
+        for s in top.get_symbols()
+        if s.is_assigned() or s.is_imported() or s.is_parameter() or s.is_namespace()
     }
     missing: list[str] = []
     tables = [top]
@@ -381,27 +389,22 @@ def _check_test_design(tree: ast.AST, modules: dict[str, Module], test_path: str
     ]
     if not tests:
         return [Issue(test_path, "defines no test_* functions")]
-
+    has_raises = lambda node: any(  # noqa: E731
+        isinstance(n, ast.Attribute) and n.attr == "raises" for n in ast.walk(node)
+    )
     asserts = [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
-    uses_raises = any(isinstance(node, ast.Attribute) and node.attr == "raises" for node in ast.walk(tree))
-    if not asserts and not uses_raises:
+    if not asserts and not has_raises(tree):
         issues.append(Issue(test_path, "contains no assertions (no assert, no pytest.raises)"))
     elif asserts and all(isinstance(assertion.test, ast.Constant) for assertion in asserts):
         issues.append(Issue(test_path, "every assertion is a constant (assert True)"))
-
     for test in tests:
-        body_asserts = any(isinstance(node, ast.Assert) for node in ast.walk(test))
-        body_raises = any(
-            isinstance(node, ast.Attribute) and node.attr == "raises" for node in ast.walk(test)
-        )
-        if not body_asserts and not body_raises:
+        if not any(isinstance(n, ast.Assert) for n in ast.walk(test)) and not has_raises(test):
             issues.append(Issue(test_path, f"{test.name} has no assertions"))
-
     imports_source = False
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             imports_source |= any(
-                alias.name.split(".")[0] in SOURCE_ROOTS or alias.name in modules for alias in node.names
+                a.name.split(".")[0] in SOURCE_ROOTS or a.name in modules for a in node.names
             )
         elif isinstance(node, ast.ImportFrom) and node.module:
             if node.module.split(".")[0] in SOURCE_ROOTS or node.module in modules:
@@ -421,7 +424,6 @@ def _check_test_design(tree: ast.AST, modules: dict[str, Module], test_path: str
 def check_test_source(
     test_path: str, content: str, modules: dict[str, Module], strict: bool = True
 ) -> list[Issue]:
-    """Check one test file against the indexed modules. Pure and side-effect free."""
     try:
         tree = ast.parse(content)
     except SyntaxError as e:
@@ -450,37 +452,7 @@ def check_test_source(
     return issues
 
 
-def check_test_file(project: str | Path, test_path: str, content: str | None = None) -> list[Issue]:
-    """Reviewer gate: lenient about modules that may still be scaffolded."""
-    root = project_root(project)
-    modules = scan_project(root)
-    if content is None:
-        content = read_file(root, test_path)
-    return check_test_source(test_path, content, modules, strict=False)
-
-
-def undefined_names(path: str, content: str) -> list[str]:
-    return _undefined_globals(content, path)
-
-
-def check_source_file(path: str, content: str) -> list[Issue]:
-    try:
-        ast.parse(content)
-    except SyntaxError as e:
-        return [Issue(path, f"syntax error at line {e.lineno}: {e.msg}")]
-    missing = _undefined_globals(content, path)
-    if not missing:
-        return []
-    return [
-        Issue(
-            path,
-            f"uses undefined name(s) {missing[:3]} without importing or defining them",
-        )
-    ]
-
-
 def check_project(project: str | Path) -> list[Issue]:
-    """Check every test file on disk, deduplicating identical messages."""
     root = project_root(project)
     modules = scan_project(root)
     issues: list[Issue] = []
@@ -501,47 +473,41 @@ def format_issues(issues: list[Issue], limit: int = 8) -> str:
 
 
 def build_coherence_queue(issues: list[Issue]) -> list[dict]:
-    """One repair entry per test file, carrying the exact contradictions."""
     by_file: dict[str, list[str]] = {}
     for issue in issues:
         messages = by_file.setdefault(issue.test_file, [])
         if issue.message not in messages:
             messages.append(issue.message)
-    queue: list[dict] = []
-    for path, messages in by_file.items():
-        purpose = "Fix the test to match the real source API: " + "; ".join(messages[:3])
-        queue.append({"path": path, "purpose": purpose[:500]})
-    return queue
+    return [
+        {
+            "path": path,
+            "purpose": ("Fix the test to match the real source API: " + "; ".join(messages[:3]))[:500],
+        }
+        for path, messages in by_file.items()
+    ]
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True, help="Project directory")
-    parser.add_argument("--file", help="Check a single test file (path relative to project)")
-    parser.add_argument("--strict", action="store_true", help="Use strict missing-module checks")
-    parser.add_argument("--api-summary", action="store_true", help="Print public API summary instead")
+    parser.add_argument("--file", help="Check one test file (relative to project)")
+    parser.add_argument("--strict", action="store_true", help="Strict missing-module checks")
+    parser.add_argument("--api-summary", action="store_true", help="Print public API summary")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
     args = parser.parse_args(argv)
-
     try:
         root = project_root(args.project)
         if args.api_summary:
             summary = api_summary(root)
-            if args.as_json:
-                print(json.dumps({"api_summary": summary}))
-            else:
-                print(summary or "(no source modules with a public API)")
+            print(json.dumps({"api_summary": summary}) if args.as_json else summary or "(no API)")
             return 0
         if args.file:
-            modules = scan_project(root)
-            content = read_file(root, args.file)
-            issues = check_test_source(args.file, content, modules, strict=args.strict)
+            issues = check_test_source(args.file, read_file(root, args.file), scan_project(root), args.strict)
         else:
             issues = check_project(root)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-
     if args.as_json:
         print(
             json.dumps(
@@ -554,8 +520,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
     elif issues:
-        print("Coherence issues:")
-        print(format_issues(issues, limit=100))
+        print("Coherence issues:\n" + "\n".join(f"- {i.test_file}: {i.message}" for i in issues[:100]))
     else:
         print("Coherence passed")
     return 1 if issues else 0

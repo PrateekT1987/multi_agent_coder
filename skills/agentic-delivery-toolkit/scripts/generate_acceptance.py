@@ -17,13 +17,59 @@ import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-
-from _project import list_files, project_root, write_file  # noqa: E402
-
 ACCEPTANCE_TEST_PATH = "tests/test_acceptance_spec.py"
+
+IGNORED_DIRS = {
+    "__pycache__",
+    ".sandbox-cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".git",
+    ".mypy_cache",
+    ".venv",
+    "node_modules",
+}
+
+
+def project_root(project: str | Path) -> Path:
+    """Resolve a project directory and refuse paths that are not directories."""
+    root = Path(project).expanduser().resolve()
+    if not root.exists():
+        raise ValueError(f"Project directory does not exist: {root}")
+    if not root.is_dir():
+        raise ValueError(f"Project path is not a directory: {root}")
+    return root
+
+
+def safe_path(root: Path, relative_path: str) -> Path:
+    """Resolve ``relative_path`` inside ``root``; block traversal."""
+    target = (root / relative_path).resolve()
+    if target != root and root not in target.parents:
+        raise ValueError(f"Path traversal blocked: {relative_path}")
+    return target
+
+
+def list_files(project: str | Path) -> list[str]:
+    """Return sorted project-relative file paths, skipping caches and VCS dirs."""
+    root = project_root(project)
+    files: list[str] = []
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root)
+        if any(part in IGNORED_DIRS for part in rel.parts):
+            continue
+        files.append(rel.as_posix())
+    return sorted(files)
+
+
+def write_file(project: str | Path, relative_path: str, content: str) -> Path:
+    root = project_root(project)
+    path = safe_path(root, relative_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path
+
 
 CLI_MARKERS = ("command-line", "command line", "cli", "argparse", "console script")
 

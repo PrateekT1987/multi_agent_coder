@@ -1,6 +1,19 @@
 ---
 name: spec-and-plan
 description: "Write a one-page specification, constraints, and an ordered file manifest before coding. Use when starting a greenfield feature or product, when requirements are ambiguous, when asked to plan an implementation, or after data discovery to turn a task into a concrete, testable build plan."
+license: MIT
+version: 0.1.0
+tags:
+  - specification
+  - planning
+  - file-manifest
+  - constraints
+  - architecture
+use_cases:
+  - Turn an ambiguous task into a one-page SPEC.md
+  - Create an ordered, justified implementation file manifest
+  - Define CLI or API surfaces, success criteria, and boundaries
+  - Plan vertical implementation slices before coding
 ---
 
 # Spec and Plan

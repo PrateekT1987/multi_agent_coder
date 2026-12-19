@@ -1,6 +1,18 @@
 ---
 name: review-and-harden
 description: "Statically review generated or edited files across correctness, readability, simplicity, tests, integration, security, and definition-of-done, producing exact REVISE findings and a repair queue. Use after implementing a slice, before accepting a file, before merging, or when asked to review code for quality and security."
+license: MIT
+version: 0.1.0
+tags:
+  - code-review
+  - security-review
+  - quality-assurance
+  - hardening
+use_cases:
+  - Review a newly implemented file or feature slice
+  - Find correctness, security, and integration defects before merging
+  - Produce exact REVISE findings and a repair queue
+  - Apply deterministic security and definition-of-done gates
 ---
 
 # Review and Harden

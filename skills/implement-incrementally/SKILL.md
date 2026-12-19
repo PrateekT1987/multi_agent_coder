@@ -1,6 +1,19 @@
 ---
 name: implement-incrementally
 description: "Implement a planned product in thin, runnable vertical slices while applying incremental delivery, API/interface design, security hardening, and contract-aware prompting. Use when writing files from a manifest, extending an existing app, implementing a CLI/API module, or repairing code without breaking the public API."
+license: MIT
+version: 0.1.0
+tags:
+  - implementation
+  - incremental-delivery
+  - api-design
+  - security
+  - coding
+use_cases:
+  - Implement a planned product in thin runnable slices
+  - Extend an existing app without breaking its public API
+  - Write CLI or API modules with boundary validation
+  - Repair implementation files with contract-aware guidance
 ---
 
 # Implement Incrementally
@@ -31,8 +44,9 @@ speculative abstractions.
   `references/security-and-hardening.md`.
 - Define request/response/error and CLI shapes before implementing them.
 - Validate all input at the boundary; never hardcode secrets, never use
-  `eval`/`exec`, `os.system`, `shell=True`, unsafe `yaml.load`, pickle/marshal on
-  untrusted data, or `verify=False`.
+  dynamic code execution, direct OS command invocation, shell subprocesses,
+  unsafe YAML loading, pickle/marshal on untrusted data, or disabled TLS
+  verification.
 - Import every name you use. In tests, reference only names in the API summary
   with exactly the listed parameters; never invent constants, functions,
   attributes, or keyword arguments.

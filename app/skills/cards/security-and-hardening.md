@@ -3,7 +3,7 @@ Treat every input as untrusted:
   parsed value downstream.
 - Never build SQL, shell or HTML from strings: parameterize queries, pass
   argv lists, rely on framework escaping.
-- No eval/exec, os.system, shell=True, pickle/marshal on untrusted data, or
+- No dynamic code execution, direct OS command invocation, shell subprocesses, pickle/marshal on untrusted data, or
   yaml.load without SafeLoader.
 - Secrets come from the environment; never hardcode keys, passwords or
   tokens, and never commit .env.
