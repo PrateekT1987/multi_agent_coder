@@ -10,7 +10,7 @@ def get_llm(
     num_predict: int | None = None,
 ):
     """
-    Provider-dispatched chat model.
+    Provider-dispatched chat model. (Can chose your own model and provider)
     - ollama: local qwen2.5-coder:3b. 3B degrades beyond 8k context, json_mode
       mitigates weak tool-calling, repeat_penalty curbs degenerate loops.
     - openrouter: hosted OpenAI-compatible endpoint. Reasoning models bill

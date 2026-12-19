@@ -1,5 +1,5 @@
 # Multi-Agent AI Coder - Greenfield Optimized
-Production-ready multi-agent system using LangGraph + FastAPI + Docker sandbox, with pluggable LLMs (local Ollama `qwen2.5-coder:3b` or any OpenRouter/OpenAI-compatible hosted model).
+Production-ready multi-agent system using LangGraph + FastAPI + Docker sandbox, with pluggable LLMs (local Ollama `your preference` or any compatible hosted model).
 
 ## Architecture for Greenfield
 Optimized for new projects: Planner -> RAG -> Coder -> Reviewer -> Tester loop.
@@ -22,17 +22,18 @@ Optimized for new projects: Planner -> RAG -> Coder -> Reviewer -> Tester loop.
 - **Static quality gates** - a deterministic security pass (`eval`/`exec`, shell execution, unsafe
   deserialization, unsafe YAML, disabled TLS, hardcoded secrets) and a definition-of-done pass
   (tests, README/commands, Dockerfile, dependencies, entry point, no TODO markers) queue exact repairs
-- **Observable** - streamed SSE events per node (planner, coder, reviewer, tester)
+- **Observable** - streamed SSE events per node (planner, coder, reviewer, tester), structured JSON logs, request/run correlation IDs and Prometheus **`/metrics`**
+- **Durable runs** - persistent SQLite job queue, per-node LangGraph checkpoints, queue/status/cancel endpoints; runs survive API restarts and resume from the last completed node
 
 ## Quick Start (docker compose)
 ```bash
-cp .env.example .env      # set API_KEYS (and OPENROUTER_API_KEY if needed)
+# set your API_KEYS
 docker compose up -d --build
 # Sandbox image used to run generated tests (built on the host, used via the socket)
 ./scripts/build_sandbox.sh
 # Pull models (first time ~2GB)
-docker exec -it $(docker compose ps -q ollama) ollama pull qwen2.5-coder:3b
-docker exec -it $(docker compose ps -q ollama) ollama pull nomic-embed-text
+docker exec -it $(docker compose ps -q ollama) ollama pull "your preference"
+docker exec -it $(docker compose ps -q ollama) ollama pull "your preference"
 
 # API
 curl http://localhost:8000/health
@@ -51,17 +52,17 @@ uv sync
 uv run uvicorn app.api.main:app --host 127.0.0.1 --port 8000
 ```
 
-## LLM provider
-`LLM_PROVIDER` selects the chat backend (embeddings always use local Ollama + `nomic-embed-text`):
+## LLM provider (Set your own LLM Provider)
+`LLM_PROVIDER` selects the chat backend (embeddings can use local Ollama + `nomic-embed-text`):
 
-- `ollama` (default): local `OLLAMA_MODEL` (`qwen2.5-coder:3b`). Fully offline; slow on CPU (~1.5-3 tok/s).
-- `openrouter`: any OpenAI-compatible hosted model via `OPENROUTER_API_KEY` + `OPENROUTER_MODEL`
-  (e.g. `nvidia/nemotron-3-ultra-550b-a55b:free`). Full E2E runs drop from ~1-2h to <10min.
+- `ollama` (default): local `OLLAMA_MODEL` (`your preference`). Fully offline; slow on CPU (~1.5-3 tok/s).
+- `compatible hosted model`
+  
 
 ```bash
-echo 'LLM_PROVIDER=openrouter
+echo 'LLM_PROVIDER="your preference"
 OPENROUTER_API_KEY=sk-or-...
-OPENROUTER_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free' >> .env
+OPENROUTER_MODEL="your preference"
 ```
 
 See `.env.example` for all knobs (`MAX_ITERATIONS`, `FILE_REVISE_LIMIT`, `LLM_REQUEST_TIMEOUT`, ...).
@@ -113,20 +114,39 @@ See [SKILLS.md](SKILLS.md) for the full installation matrix, workflow, tool
 reference, and safety contract.
 
 ## API
-All endpoints except `/health` require the `X-API-Key` header (keys from `API_KEYS`).
-Without configured keys the run endpoints return `503` (secure by default).
+All endpoints except `/health` and `/metrics` require the `X-API-Key` header (keys from
+`API_KEYS`). Without configured keys the run endpoints return `503` (secure by default).
 
-- `POST /run` - stream events (planner, coder, reviewer, tester); always ends with a
-  `done` event carrying `status` (`done` / `failed` / `timeout` / `error`) and
-  `tests_passed`; failures emit an `error` event first
-- `POST /run/sync` - blocking, returns final state (`status`, `tests_passed`, logs)
+- `POST /run` - enqueue a run and stream events (planner, coder, reviewer, tester); always
+  ends with a `done` event carrying `status` (`done` / `failed` / `cancelled` / `timeout` /
+  `error`) and `tests_passed`; failures emit an `error` event first. Returns `X-Run-Id`.
+- `POST /run/sync` - enqueue a run, wait for completion and return final state (`run_id`,
+  `status`, `tests_passed`, logs); `504` on wall-clock timeout, `409` if cancelled.
+- `GET /runs` - list runs (optional `?status=&limit=`)
+- `GET /runs/{run_id}` - run status, result and stored events
+- `POST /runs/{run_id}/cancel` - persist a cancel request (queued runs cancel immediately;
+  running runs stop cooperatively at the next node boundary/poll and stay cancelled across
+  restarts)
 - `GET /projects` - list workspace projects
 - `GET /projects/{name}` - list files in a project (`404` if missing)
 - `GET /health` - public liveness probe (no secrets, no host paths)
+- `GET /metrics` - Prometheus text-format metrics (protect at the ingress/network layer)
 
 Admission control: `RATE_LIMIT_PER_MINUTE` per key, `MAX_CONCURRENT_RUNS` in-flight
 runs (`429` + `Retry-After`), `RUN_TIMEOUT` whole-run wall clock (`504` / SSE `error`),
 and request caps (task <= 4000 chars, project names `[A-Za-z0-9_-]{1,64}`).
+
+Every request accepts/returns an `X-Request-ID` (generated when absent) and logs carry
+`request_id` and `run_id`. JSON logs never include API keys, task text or file contents.
+
+## Durable runs and cancellation
+Runs are persisted in SQLite (`RUN_DB_PATH`) with events and status; LangGraph checkpoints
+are stored in `CHECKPOINT_DB_PATH` using a stdlib `sqlite3` checkpointer (`app/runs/`).
+A background dispatcher claims queued runs up to `MAX_CONCURRENT_RUNS`. On startup,
+`running` rows left by a dead process are requeued and resume from their last completed
+node; rows with a persisted cancel request recover as `cancelled`. SQLite WAL mode keeps
+submission, progress and cancellation safe across API restarts. This is a single-replica
+deployment model; use a shared queue/checkpointer (Postgres/Redis) before horizontal scale.
 
 ```bash
 curl -N -X POST http://127.0.0.1:8000/run \
@@ -153,8 +173,19 @@ Generated code is untrusted and only ever runs inside a throwaway container:
   `SANDBOX_PIDS_LIMIT`).
 - **No bytecode litter** - `PYTHONPYCACHEPREFIX` sends `compileall` output to `/tmp`.
 
-Residual risk: the API needs the Docker socket to launch sandboxes, and the Docker API
-is root-equivalent. Run the stack on a host you trust, or front the socket with a proxy.
+Docker access: `docker-compose.yml` no longer mounts `/var/run/docker.sock` into the API
+container. A narrow `tecnativa/docker-socket-proxy` sidecar exposes only the endpoints the
+launcher needs (`containers`, `images`, `start`, `ping`, `version`, `POST`); `exec`,
+`build`, `secrets`, `volumes`, `networks`, `swarm`, `system` and `auth` are denied. The API
+talks to it via `SANDBOX_DOCKER_HOST=tcp://docker-proxy:2375`. For stronger isolation on a
+host that may run genuinely untrusted workloads, use rootless Docker and point
+`SANDBOX_DOCKER_HOST=unix:///run/user/1000/docker.sock` (or the rootless `DOCKER_HOST`).
+Containerized deployments must also set `SANDBOX_HOST_WORKSPACE_DIR` and
+`SANDBOX_HOST_CACHE_DIR` so bind-mount sources are host paths (compose does this).
+
+Residual risk: a socket proxy still permits creating containers with arbitrary mounts, and
+the Docker daemon API remains powerful. Treat the sandbox host as dedicated/trusted, keep
+the proxy off public networks, and prefer rootless Docker for untrusted multi-tenant use.
 
 ## Development
 ```bash
@@ -177,12 +208,14 @@ Done: API-key auth + rate/concurrency admission control, request caps, fail-clos
 compile gate, terminal SSE status contract, sandbox isolation (non-root, offline tests,
 caps/pids/memory limits), 404-without-creation reads, single dependency source, non-root
 image, CI, static test/source coherence gate, deterministic CLI acceptance tests, test design gate,
-deterministic engineering-skill routing, security and definition-of-done gates.
+deterministic engineering-skill routing, security and definition-of-done gates,
+durable runs (SQLite queue/events/checkpoints, startup recovery, cancellation),
+structured JSON logs with request/run correlation IDs and Prometheus `/metrics`,
+Docker socket proxy for the sandbox launcher (rootless Docker recommended for untrusted hosts).
 
 Remaining:
-- [ ] Durable runs: checkpointing, job queue and cancellation across restarts
-- [ ] Multi-replica: move the in-process rate limiter/concurrency cap to Redis
-- [ ] Structured logging, correlation IDs and metrics
+- [ ] Multi-replica: move the in-process rate limiter/concurrency cap and run queue to
+  shared services (Redis/Postgres) before horizontal scaling
 - [ ] Put Ollama behind vLLM for scale
-- [ ] Human-in-the-loop interrupt before git push
-- [ ] Docker socket proxy (or rootless Docker) for the sandbox launcher
+- [ ] Human-in-the-loop interrupt before git push (only if automated `git push` is added)
+- [ ] Rootless Docker deployment baked into the default production host runbook

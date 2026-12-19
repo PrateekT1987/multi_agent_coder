@@ -188,3 +188,44 @@ def test_sandbox_user_defaults_to_invoking_uid(workspace, monkeypatch):
     monkeypatch.setattr(settings, "sandbox_user", "")
     expected = f"{os.getuid()}:{os.getgid()}"
     assert sandbox.sandbox_user() == expected
+
+
+def test_client_uses_configured_docker_host(monkeypatch):
+    seen: dict[str, str] = {}
+
+    class FakeClient:
+        def ping(self):
+            return True
+
+    def fake_from_env():
+        raise AssertionError("from_env must not be used when SANDBOX_DOCKER_HOST is set")
+
+    def fake_client(base_url=None):
+        seen["base_url"] = base_url
+        return FakeClient()
+
+    monkeypatch.setattr(settings, "sandbox_docker_host", "tcp://docker-proxy:2375")
+    monkeypatch.setattr(sandbox.docker, "from_env", fake_from_env)
+    monkeypatch.setattr(sandbox.docker, "DockerClient", fake_client)
+    sandbox.reset_client()
+    try:
+        assert sandbox.get_client() is not None
+        assert seen["base_url"] == "tcp://docker-proxy:2375"
+    finally:
+        sandbox.reset_client()
+
+
+def test_host_mount_paths_are_mapped_for_containerized_api(workspace, docker, monkeypatch):
+    monkeypatch.setattr(settings, "workspace_dir", workspace)
+    monkeypatch.setattr(settings, "sandbox_cache_dir", workspace / "cache")
+    monkeypatch.setattr(settings, "sandbox_host_workspace_dir", str(workspace / "hostws"))
+    monkeypatch.setattr(settings, "sandbox_host_cache_dir", str(workspace / "hostcache"))
+    file_tools.write_file("demo", "src/main.py", "print(1)")
+
+    sandbox.run_in_sandbox("demo", "true")
+
+    call = docker.calls[0]
+    assert set(call["volumes"]) == {
+        str((workspace / "hostws" / "demo").resolve()),
+        str((workspace / "hostcache" / "demo" / "deps").resolve()),
+    }

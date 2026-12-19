@@ -5,7 +5,8 @@ from app.core.config import settings
 from app.graph.state import CodingState
 
 
-def build_graph():
+def build_graph(checkpointer=None):
+    """Compile the workflow graph; pass a checkpointer for durable resumption."""
     graph = StateGraph(CodingState)
 
     graph.add_node("planner", planner_node)
@@ -52,14 +53,9 @@ def build_graph():
 
     graph.add_conditional_edges("tester", route_after_test, {"coder": "coder", END: END})
 
-    # For production with Postgres checkpoint:
-    # from langgraph.checkpoint.postgres import PostgresSaver
-    # from app.core.config import settings
-    # checkpointer = PostgresSaver.from_conn_string(settings.postgres_dsn)
-    # checkpointer.setup()
-    # return graph.compile(checkpointer=checkpointer, interrupt_before=["reviewer"] if you want HITL)
-
-    return graph.compile()
+    # The API worker compiles with SqliteCheckpointSaver so each completed node
+    # is durable and a restarted worker resumes instead of starting over.
+    return graph.compile(checkpointer=checkpointer)
 
 
 # Singleton
@@ -67,7 +63,17 @@ _graph = None
 
 
 def get_graph():
+    """Compiled singleton with a durable SQLite checkpointer for API runs."""
     global _graph
     if _graph is None:
-        _graph = build_graph()
+        from app.core.config import settings
+        from app.runs.checkpoint import SqliteCheckpointSaver
+
+        _graph = build_graph(checkpointer=SqliteCheckpointSaver(settings.checkpoint_db_path))
     return _graph
+
+
+def reset_graph() -> None:
+    """Drop the compiled singleton (used by tests and after config changes)."""
+    global _graph
+    _graph = None

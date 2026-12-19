@@ -12,3 +12,4 @@ wheels/
 workspace/
 .sandbox-cache/
 .e2e-logs/
+.data/

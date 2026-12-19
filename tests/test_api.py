@@ -35,9 +35,18 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "rate_limit_per_minute", 100)
     monkeypatch.setattr(settings, "max_concurrent_runs", 4)
     monkeypatch.setattr(settings, "run_timeout", 60)
+    monkeypatch.setattr(settings, "run_db_path", tmp_path / "runs.sqlite3")
+    monkeypatch.setattr(settings, "checkpoint_db_path", tmp_path / "checkpoints.sqlite3")
+    monkeypatch.setattr(settings, "run_worker_poll_interval", 0.05)
     security.reset_rate_limiter()
     monkeypatch.setattr(security, "_active_runs", 0)
-    return TestClient(api.app)
+    api.reset_run_service()
+    from app.graph import builder
+
+    builder.reset_graph()
+    yield TestClient(api.app)
+    api.reset_run_service()
+    builder.reset_graph()
 
 
 @pytest.fixture

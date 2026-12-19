@@ -22,6 +22,7 @@ from pathlib import Path
 
 import docker
 from app.core.config import settings
+from app.core.observability import METRICS
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +47,12 @@ def get_client() -> docker.DockerClient | None:
     with _client_lock:
         if _client is None:
             try:
-                candidate = docker.from_env()
+                host = settings.sandbox_docker_host.strip()
+                candidate = docker.DockerClient(base_url=host) if host else docker.from_env()
                 candidate.ping()
             except Exception as e:
                 logger.warning("Docker daemon unavailable: %s", e)
+                METRICS.inc("sandbox_runs_total", labels={"outcome": "daemon_unavailable"})
                 return None
             _client = candidate
         return _client
@@ -117,6 +120,17 @@ def _deps_ready(cache: Path, digest: str) -> bool:
         return False
 
 
+def _host_mount_path(path: Path, local_root: Path, host_root: str) -> Path:
+    """Translate a container-local path to the daemon host path when configured."""
+    if not host_root.strip():
+        return path
+    try:
+        rel = path.resolve().relative_to(local_root.resolve())
+    except ValueError:
+        return path
+    return Path(host_root).expanduser().resolve() / rel
+
+
 def _container_kwargs(
     *,
     image: str,
@@ -127,13 +141,17 @@ def _container_kwargs(
     allow_network: bool,
 ) -> dict:
     """Every security flag lives here so the policy is auditable in one place."""
+    project_mount = _host_mount_path(
+        project_root, settings.workspace_dir, settings.sandbox_host_workspace_dir
+    )
+    deps_mount = _host_mount_path(deps_dir, settings.sandbox_cache_dir, settings.sandbox_host_cache_dir)
     return {
         "image": image,
         "name": name,
         "command": ["sh", "-c", shell_command],
         "volumes": {
-            str(project_root): {"bind": SANDBOX_MOUNT, "mode": "rw"},
-            str(deps_dir): {"bind": DEPS_MOUNT, "mode": "rw"},
+            str(project_mount): {"bind": SANDBOX_MOUNT, "mode": "rw"},
+            str(deps_mount): {"bind": DEPS_MOUNT, "mode": "rw"},
         },
         "working_dir": SANDBOX_MOUNT,
         "detach": True,
@@ -210,10 +228,19 @@ def _install_command(image_needs_pytest: bool) -> str:
     return cmd + " || echo 'dependency install failed (continuing)'"
 
 
+def _record_sandbox(started: float, result: dict) -> None:
+    outcome = "success" if result.get("success") else "failure"
+    if result.get("unavailable"):
+        outcome = "unavailable"
+    METRICS.inc("sandbox_runs_total", labels={"outcome": outcome})
+    METRICS.observe("sandbox_run_duration_seconds", time.monotonic() - started, labels={"outcome": outcome})
+
+
 def run_in_sandbox(
     project_name: str, command: str, timeout: int | None = None, compile_gate: bool = False
 ) -> dict:
     """Execute ``command`` in a locked-down container and return logs + exit code."""
+    started = time.monotonic()
     timeout = timeout or settings.sandbox_timeout
     if compile_gate:
         # deterministic quality gate: no .py file may fail bytecode compilation
@@ -289,4 +316,6 @@ def run_in_sandbox(
         allow_network=settings.sandbox_allow_network,
     )
     combined = f"{install_logs}\n{logs}".strip() if install_logs else logs
-    return {"exit_code": exit_code, "logs": combined[-20000:], "success": exit_code == 0}
+    result = {"exit_code": exit_code, "logs": combined[-20000:], "success": exit_code == 0}
+    _record_sandbox(started, result)
+    return result

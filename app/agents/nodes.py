@@ -1,6 +1,8 @@
 import ast
 import json
+import logging
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -8,6 +10,7 @@ from typing import Any
 from app.agents.prompts import CODER_PROMPT, PLANNER_PROMPT, REVIEWER_PROMPT, TESTER_PROMPT
 from app.core.config import settings
 from app.core.llm import get_llm
+from app.core.observability import log_llm_call
 from app.graph.state import CodingState
 from app.skills import SkillContext, render_skills, select_skills
 from app.tools.acceptance import (
@@ -28,6 +31,8 @@ from app.tools.file_tools import get_all_files_content, list_files, write_file
 from app.tools.gates import build_gate_queue, check_project_gates, check_security
 from app.tools.rag import retrieve_context
 from app.tools.sandbox import run_in_sandbox
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MANIFEST = [
     {"path": "src/main.py", "purpose": "main app"},
@@ -68,9 +73,12 @@ def parse_json_output(text: str) -> dict:
             if isinstance(data, dict):
                 return data
         except Exception as e:
-            print(f"JSON parse failed: {e} \nRaw: {text[:500]}")
+            logger.warning(
+                "llm_json_parse_failed",
+                extra={"error_type": type(e).__name__, "response_chars": len(text)},
+            )
     else:
-        print(f"JSON parse failed: no object in Raw: {text[:500]}")
+        logger.warning("llm_json_parse_failed", extra={"response_chars": len(text)})
     return {}
 
 
@@ -103,13 +111,25 @@ def safe_invoke(llm, prompt: str) -> str:
     errors we return '' so the graph keeps moving instead of hanging forever.
     """
     timeout = settings.llm_request_timeout
+    started = time.monotonic()
     ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="llm-call")
     try:
         future = ex.submit(llm.invoke, prompt, stream=False)
         resp = future.result(timeout=timeout)
-        return getattr(resp, "content", "") or ""
+        content = getattr(resp, "content", "") or ""
+        log_llm_call("success" if content else "empty", time.monotonic() - started)
+        return content
     except Exception as e:
-        print(f"LLM invoke failed/timed out after {timeout}s: {type(e).__name__}: {e}")
+        duration = time.monotonic() - started
+        log_llm_call("timeout" if "Timeout" in type(e).__name__ else "error", duration)
+        logger.warning(
+            "llm_invoke_failed",
+            extra={
+                "error_type": type(e).__name__,
+                "timeout_s": timeout,
+                "duration_ms": round(duration * 1000, 2),
+            },
+        )
         return ""
     finally:
         ex.shutdown(wait=False, cancel_futures=True)

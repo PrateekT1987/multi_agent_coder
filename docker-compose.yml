@@ -18,6 +18,45 @@ services:
       - qdrant_data:/qdrant/storage
     restart: unless-stopped
 
+  # Narrow Docker API proxy: the API container never mounts the host socket.
+  # Only the endpoints needed to create/start/wait/log/remove sandbox containers
+  # are enabled; exec, build, secrets, volumes, networks, swarm and system are
+  # explicitly denied. It is reachable only on the internal compose network.
+  # For stronger isolation on an untrusted host, use rootless Docker instead and
+  # point SANDBOX_DOCKER_HOST at the rootless daemon.
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:lts
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      POST: 1
+      CONTAINERS: 1
+      IMAGES: 1
+      ALLOW_START: 1
+      PING: 1
+      VERSION: 1
+      AUTH: 0
+      BUILD: 0
+      COMMIT: 0
+      CONFIGS: 0
+      DISTRIBUTION: 0
+      EVENTS: 0
+      EXEC: 0
+      INFO: 0
+      NETWORKS: 0
+      NODES: 0
+      PLUGINS: 0
+      SECRETS: 0
+      SERVICES: 0
+      SESSION: 0
+      SWARM: 0
+      SYSTEM: 0
+      TASKS: 0
+      VOLUMES: 0
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
   api:
     build: .
     # Secrets (OPENROUTER_API_KEY, API_KEYS, ...) stay in .env, never in this file.
@@ -28,26 +67,30 @@ services:
     volumes:
       - ./workspace:/app/workspace
       # Dependency cache shared with the sandbox containers (one install per requirements hash).
-      - sandbox_cache:/app/.sandbox-cache
-      # Required to launch sandbox containers. Residual risk: the Docker API is
-      # root-equivalent, so only run this stack on a host you trust.
-      - /var/run/docker.sock:/var/run/docker.sock
+      - ./.sandbox-cache:/app/.sandbox-cache
+      # Durable run queue, events and LangGraph checkpoints survive restarts.
+      - run_data:/app/.data
     environment:
       - OLLAMA_BASE_URL=http://ollama:11434
       - QDRANT_URL=http://qdrant:6333
       - WORKSPACE_DIR=/app/workspace
       - SANDBOX_CACHE_DIR=/app/.sandbox-cache
-    # Match the image's appuser and give it access to the docker socket group.
+      - RUN_DB_PATH=/app/.data/runs.sqlite3
+      - CHECKPOINT_DB_PATH=/app/.data/checkpoints.sqlite3
+      - SANDBOX_DOCKER_HOST=tcp://docker-proxy:2375
+      # The Docker daemon resolves bind-mount sources on the host filesystem.
+      - SANDBOX_HOST_WORKSPACE_DIR=${PWD}/workspace
+      - SANDBOX_HOST_CACHE_DIR=${PWD}/.sandbox-cache
+    # Match the image's appuser; no docker group/socket access is needed.
     user: "1000:1000"
-    group_add:
-      - "${DOCKER_GID:-999}"
     security_opt:
       - no-new-privileges:true
     depends_on:
       - ollama
+      - docker-proxy
     restart: unless-stopped
 
 volumes:
   ollama_data:
   qdrant_data:
-  sandbox_cache:
+  run_data:

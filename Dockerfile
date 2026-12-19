@@ -22,7 +22,9 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY app ./app
 COPY scripts ./scripts
 COPY docker ./docker
-RUN chmod +x scripts/*.sh && chown -R appuser:appuser /app
+RUN mkdir -p /app/workspace /app/.sandbox-cache /app/.data \
+    && chmod +x scripts/*.sh \
+    && chown -R appuser:appuser /app
 
 USER appuser
 EXPOSE 8000

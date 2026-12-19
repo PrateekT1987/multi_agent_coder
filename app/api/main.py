@@ -1,10 +1,12 @@
 import asyncio
 import json
-import time
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.api.security import (
@@ -14,11 +16,42 @@ from app.api.security import (
     require_api_key,
 )
 from app.core.config import settings
+from app.core.observability import (
+    METRICS,
+    ObservabilityMiddleware,
+    configure_logging,
+    current_request_id,
+)
 from app.graph.builder import get_graph
+from app.runs import worker
+from app.runs.store import TERMINAL_STATUSES
+from app.runs.worker import RunService
 from app.tools.file_tools import get_project_root, list_files
 from app.tools.sandbox import sandbox_status
 
-app = FastAPI(title="Multi-Agent Greenfield Coder", version="1.0.0")
+logger = logging.getLogger(__name__)
+initial_state = worker.initial_state
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    configure_logging()
+    service = get_run_service()
+    service.start()
+    logger.info("api_started")
+    try:
+        yield
+    finally:
+        service.stop()
+        logger.info("api_stopped")
+
+
+app = FastAPI(
+    title="Multi-Agent Greenfield Coder",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+app.add_middleware(ObservabilityMiddleware)
 
 PROJECT_NAME_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 
@@ -29,29 +62,17 @@ class TaskRequest(BaseModel):
     stream: bool = True
 
 
-def initial_state(task: str, project_name: str) -> dict[str, Any]:
-    return {
-        "task": task,
-        "project_name": project_name,
-        "plan": [],
-        "architecture": "",
-        "file_manifest": [],
-        "context": "",
-        "retrieved_docs": [],
-        "files": {},
-        "current_file": None,
-        "fix_queue": [],
-        "review_feedback": "",
-        "review_passed": False,
-        "test_results": "",
-        "tests_passed": False,
-        "iteration": 0,
-        "fix_attempts": 0,
-        "file_revises": {},
-        "status": "planning",
-        "messages": [],
-        "logs": [],
-    }
+def _graph_factory() -> Any:
+    # Resolved dynamically so tests and configuration can replace get_graph.
+    return get_graph()
+
+
+def get_run_service() -> RunService:
+    return worker.get_service(graph_factory=_graph_factory)
+
+
+def reset_run_service() -> None:
+    worker.reset_service()
 
 
 @app.get("/health")
@@ -67,7 +88,22 @@ def health():
         "auth": "enabled" if settings.api_keys.strip() else "disabled",
         "sandbox": "ok" if sandbox_status()["available"] else "unavailable",
         "max_iterations": settings.max_iterations,
+        "runs": "durable",
     }
+
+
+@app.get("/metrics")
+def metrics():
+    """Prometheus text-format metrics (protect at the ingress/network layer)."""
+    try:
+        service = worker.get_service(graph_factory=_graph_factory)
+        service.refresh_metrics()
+    except Exception:
+        pass
+    return Response(
+        content=METRICS.render(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 
 
 @app.get("/projects")
@@ -94,94 +130,148 @@ def _sse(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload)}\n\n"
 
 
-async def event_streamer(task: str, project_name: str):
-    """SSE stream that always terminates with a status-bearing `done` event."""
-    graph = get_graph()
-    started = time.monotonic()
-    last_state: dict[str, Any] = {}
-    outcome = "error"
+def _done_from_run(run: dict[str, Any]) -> dict[str, Any]:
+    result = run.get("result") or {}
+    files = result.get("files")
+    if files is None:
+        try:
+            files = list_files(run["project_name"])
+        except Exception:
+            files = []
+    payload: dict[str, Any] = {
+        "node": "done",
+        "status": run.get("status"),
+        "project": run.get("project_name"),
+        "files": files,
+        "tests_passed": bool(run.get("tests_passed") or result.get("tests_passed")),
+        "iteration": run.get("iteration", result.get("iteration")),
+        "fix_attempts": run.get("fix_attempts", result.get("fix_attempts")),
+    }
+    if run.get("request_id"):
+        payload["request_id"] = run["request_id"]
+    return payload
 
+
+async def event_streamer(task: str, project_name: str, run_id: str | None = None):
+    """Replay durable SSE events until the terminal `done` event arrives."""
+    service = get_run_service()
+    if run_id is None:
+        run = service.submit(task, project_name, request_id=current_request_id())
+        run_id = run["run_id"]
+    after_id = 0
+    while True:
+        events = service.store.list_events(run_id, after_id=after_id)
+        for event_id, payload in events:
+            after_id = event_id
+            yield _sse(payload)
+            if payload.get("node") == "done":
+                return
+        run = service.store.get_run(run_id)
+        if run is None:
+            yield _sse(
+                {
+                    "node": "error",
+                    "error": "Run record not found",
+                    "run_id": run_id,
+                }
+            )
+            yield _sse(
+                {
+                    "node": "done",
+                    "status": "error",
+                    "project": project_name,
+                    "files": [],
+                    "tests_passed": False,
+                    "run_id": run_id,
+                }
+            )
+            return
+        if run["status"] in TERMINAL_STATUSES and not service.store.has_done_event(run_id):
+            # A worker crash/restart cancelled a queued run before it could emit
+            # the terminal event; preserve the SSE contract with a synthesized done.
+            yield _sse(_done_from_run(run))
+            return
+        await asyncio.sleep(0.05)
+
+
+async def _stream_with_slot(run_id: str, task: str, project_name: str):
     try:
-        async for event in graph.astream(initial_state(task, project_name)):
-            if time.monotonic() - started > settings.run_timeout:
-                yield _sse(
-                    {
-                        "node": "error",
-                        "error": f"Run exceeded the {settings.run_timeout}s wall-clock limit",
-                        "iteration": last_state.get("iteration"),
-                        "fix_attempts": last_state.get("fix_attempts"),
-                    }
-                )
-                outcome = "timeout"
-                break
-            for node_name, node_state in event.items():
-                last_state = node_state
-                current = node_state.get("current_file") or {}
-                yield _sse(
-                    {
-                        "node": node_name,
-                        "status": node_state.get("status"),
-                        "logs": (node_state.get("logs") or [])[-3:],
-                        "iteration": node_state.get("iteration"),
-                        "fix_attempts": node_state.get("fix_attempts"),
-                        "current_file": current.get("path"),
-                        "review": node_state.get("review_feedback"),
-                        "tests_passed": node_state.get("tests_passed"),
-                    }
-                )
-                await asyncio.sleep(0.05)
-        else:
-            outcome = last_state.get("status") or "done"
-    except Exception as e:
-        yield _sse(
-            {
-                "node": "error",
-                "error": f"{type(e).__name__}: {e}",
-                "iteration": last_state.get("iteration"),
-                "fix_attempts": last_state.get("fix_attempts"),
-            }
-        )
-        outcome = "error"
-
-    try:
-        final_files = list_files(project_name)
-    except Exception:
-        final_files = []
-    yield _sse(
-        {
-            "node": "done",
-            "status": outcome,
-            "project": project_name,
-            "files": final_files,
-            "tests_passed": bool(last_state.get("tests_passed")),
-            "iteration": last_state.get("iteration"),
-            "fix_attempts": last_state.get("fix_attempts"),
-        }
-    )
-
-
-async def _stream_with_slot(task: str, project_name: str):
-    try:
-        async for chunk in event_streamer(task, project_name):
+        async for chunk in event_streamer(task, project_name, run_id=run_id):
             yield chunk
     finally:
         release_run_slot()
+
+
+async def _wait_for_terminal(run_id: str) -> dict[str, Any]:
+    service = get_run_service()
+    while True:
+        run = service.store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+        if run["status"] in TERMINAL_STATUSES:
+            return run
+        await asyncio.sleep(0.05)
+
+
+async def _run_blocking(req: TaskRequest, run_id: str | None = None):
+    service = get_run_service()
+    if run_id is None:
+        run = service.submit(req.task, req.project_name, request_id=current_request_id())
+        run_id = run["run_id"]
+    run = await _wait_for_terminal(run_id)
+    if run["status"] == "timeout":
+        raise HTTPException(
+            status_code=504,
+            detail=run.get("error") or f"Run exceeded the {settings.run_timeout}s wall-clock limit",
+        )
+    if run["status"] == "error":
+        raise HTTPException(status_code=500, detail=run.get("error") or "Run failed")
+    if run["status"] == "cancelled":
+        raise HTTPException(status_code=409, detail="Run was cancelled")
+    result = run.get("result") or {}
+    return JSONResponse(
+        {
+            "run_id": run_id,
+            "project_name": req.project_name,
+            "status": run["status"],
+            "files": result.get("files", list_files(req.project_name)),
+            "logs": result.get("logs", []),
+            "test_results": (result.get("test_results") or "")[:5000],
+            "architecture": result.get("architecture"),
+            "plan": result.get("plan", []),
+            "fix_attempts": result.get("fix_attempts", 0),
+            "tests_passed": bool(run.get("tests_passed") or result.get("tests_passed")),
+        },
+        headers={"X-Run-Id": run_id},
+    )
 
 
 @app.post("/run")
 async def run_task(req: TaskRequest, key: str = Depends(require_api_key)):
     check_rate_limit(key)
     acquire_run_slot()
-    if req.stream:
-        return StreamingResponse(
-            _stream_with_slot(req.task, req.project_name),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+    service = get_run_service()
     try:
-        return await _run_blocking(req)
-    finally:
+        run = service.submit(req.task, req.project_name, request_id=current_request_id())
+        run_id = run["run_id"]
+        if req.stream:
+            return StreamingResponse(
+                _stream_with_slot(run_id, req.task, req.project_name),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                    "X-Run-Id": run_id,
+                },
+            )
+        return await _run_blocking(req, run_id=run_id)
+    except Exception:
         release_run_slot()
+        raise
+    finally:
+        if req.stream:
+            # The streaming generator owns the slot and releases it on close.
+            pass
 
 
 @app.post("/run/sync")
@@ -194,28 +284,56 @@ async def run_sync(req: TaskRequest, key: str = Depends(require_api_key)):
         release_run_slot()
 
 
-async def _run_blocking(req: TaskRequest):
-    graph = get_graph()
-    try:
-        final_state = await asyncio.wait_for(
-            graph.ainvoke(initial_state(req.task, req.project_name)),
-            timeout=settings.run_timeout,
-        )
-    except TimeoutError as e:
-        raise HTTPException(
-            status_code=504,
-            detail=f"Run exceeded the {settings.run_timeout}s wall-clock limit",
-        ) from e
-    return JSONResponse(
-        {
-            "project_name": req.project_name,
-            "status": final_state.get("status"),
-            "files": list_files(req.project_name),
-            "logs": final_state.get("logs", []),
-            "test_results": (final_state.get("test_results") or "")[:5000],
-            "architecture": final_state.get("architecture"),
-            "plan": final_state.get("plan", []),
-            "fix_attempts": final_state.get("fix_attempts", 0),
-            "tests_passed": bool(final_state.get("tests_passed")),
-        }
-    )
+def _public_run(run: dict[str, Any], *, include_result: bool = False) -> dict[str, Any]:
+    data = {
+        "run_id": run["run_id"],
+        "request_id": run.get("request_id"),
+        "task": run.get("task"),
+        "project_name": run.get("project_name"),
+        "status": run.get("status"),
+        "cancel_requested": run.get("cancel_requested"),
+        "created_at": run.get("created_at"),
+        "updated_at": run.get("updated_at"),
+        "started_at": run.get("started_at"),
+        "finished_at": run.get("finished_at"),
+        "attempts": run.get("attempts"),
+        "worker_id": run.get("worker_id"),
+        "iteration": run.get("iteration"),
+        "fix_attempts": run.get("fix_attempts"),
+        "tests_passed": run.get("tests_passed"),
+        "error": run.get("error"),
+    }
+    if include_result:
+        data["result"] = run.get("result")
+    return data
+
+
+@app.get("/runs")
+def list_runs(
+    status: str | None = None,
+    limit: int = 50,
+    _: str = Depends(require_api_key),
+):
+    service = get_run_service()
+    runs = service.store.list_runs(status=status, limit=limit)
+    return {"runs": [_public_run(run) for run in runs]}
+
+
+@app.get("/runs/{run_id}")
+def get_run(run_id: str, _: str = Depends(require_api_key)):
+    service = get_run_service()
+    run = service.store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+    data = _public_run(run, include_result=True)
+    data["events"] = [payload for _, payload in service.store.list_events(run_id)]
+    return data
+
+
+@app.post("/runs/{run_id}/cancel")
+def cancel_run(run_id: str, _: str = Depends(require_api_key)):
+    service = get_run_service()
+    run = service.cancel(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+    return _public_run(run)
