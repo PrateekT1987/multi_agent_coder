@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Multi-agent AI coder: Planner -> Coder -> Reviewer -> Tester over local Ollama + LangGraph + FastAPI + Docker sandbox"
 readme = "README.md"
 authors = [
-    { name = "Prateek Thambad", email = "thambadp@gmail.com" }
+    { name = "*", email = "*" }
 ]
 requires-python = ">=3.13"
 dependencies = [
