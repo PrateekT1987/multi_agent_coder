@@ -223,7 +223,9 @@ The upload scan detects permissions from the ZIP. Review and confirm these:
   Python interpreter. `run_sandbox.py` and `validate_delivery.py --run-tests`
   invoke the Docker CLI using argument lists, not host shell interpolation.
   Inside the container, the requested test command runs through the container's
-  shell after the container policy is applied.
+  shell after the container policy is applied. The sandbox cleanup uses targeted
+  `find ... -delete` commands inside the throwaway container; no `rm -rf`
+  command is used by the shipped skills.
 - **Reads files:** The scripts read project files under the explicit `--project`
   directory, a manifest or log file passed by path, and the local source path
   passed to `profile_data.py`. `check_gates.py`, `check_coherence.py`,
@@ -247,8 +249,8 @@ The upload scan detects permissions from the ZIP. Review and confirm these:
   required. The scripts do not harvest environment variables or send local data
   over the network. They read only the process user and group ids to run
   sandbox containers as a non-root user.
-- **Services:** Docker (required service for sandboxed test runs). Python 3.10
-  or newer is the local runtime for all scripts. Docker is used only by
+- **Services:** Docker is a required service for sandboxed test runs. Python
+  3.10 or newer is the local runtime for all scripts. Docker is used only by
   `run_sandbox.py` and `validate_delivery.py --run-tests`; static workflows do
   not connect to external services. No login or Agensi tool is required.
 

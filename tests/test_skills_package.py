@@ -358,7 +358,9 @@ def test_agensi_listing_assets_and_copy():
     for required in ("Docker", "Network access", "Reads files", "Writes files", "profile_data.py"):
         assert required in permissions
     assert "**Services:**" in permissions
-    assert "required service for sandboxed test runs" in permissions
+    assert "Docker is a required service for sandboxed test runs" in permissions
+    assert "no `rm -rf`" in permissions
+    assert "find ... -delete" in permissions
     assert "Docker is optional" not in listing
 
     logo = REPO_ROOT / "agensi" / "logo.png"
