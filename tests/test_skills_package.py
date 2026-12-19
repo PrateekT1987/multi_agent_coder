@@ -190,12 +190,16 @@ def test_skill_scripts_have_no_cross_module_imports():
 
 
 def test_packager_builds_deterministic_clean_zip(tmp_path):
+    assert packager.DEFAULT_SOURCE_DIR == SKILLS_DIR
     source = tmp_path / "skills"
     shutil.copytree(SKILLS_DIR, source, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     junk = {
         source / ".DS_Store": b"junk",
         source / ".env": b"API_KEYS=real-secret\n",
         source / "__pycache__" / "leak.pyc": b"bytecode",
+        source / ".pytest_cache" / "v" / "cache" / "nodeids": b"cache",
+        source / ".git" / "config": b"[core]\n",
+        source / "agentic-delivery-toolkit" / "scripts" / "leak.pyc": b"bytecode",
         source / "multi-agent-coder" / "._SKILL.md": b"resource fork",
     }
     for path, content in junk.items():
@@ -219,7 +223,18 @@ def test_packager_builds_deterministic_clean_zip(tmp_path):
         assert all(name.startswith("skills/") for name in names)
         assert names.count("skills/multi-agent-coder/SKILL.md") == 1
         assert sum(name.endswith("/SKILL.md") for name in names) == 8
-        for forbidden in ("__pycache__", ".pyc", ".DS_Store", "/.env", "/._", "Misc/"):
+        for forbidden in (
+            "__pycache__",
+            ".pyc",
+            ".pytest_cache",
+            ".git",
+            ".DS_Store",
+            "/.env",
+            "/._",
+            "Misc/",
+            "app/",
+            "vendored/",
+        ):
             assert not any(forbidden in name for name in names), forbidden
         for info in archive.infolist():
             assert info.date_time == packager.FIXED_DATE
@@ -254,6 +269,7 @@ def test_skill_package_security_scan_hygiene():
         text = path.read_text(encoding="utf-8")
         assert not re.search(r"https?://[A-Za-z0-9]", text), relative
         assert "www." not in text.lower(), relative
+        assert not re.search(r"""["'](?:eval|exec)["']""", text), relative
         for phrase in (
             "ignore previous instructions",
             "ignore all previous instructions",
@@ -262,7 +278,7 @@ def test_skill_package_security_scan_hygiene():
             "os.system",
             "shell=True",
             "create_subprocess_shell",
-            "rm -rf /",
+            "rm -rf",
             "chmod 777",
         ):
             assert phrase not in text.lower(), (relative, phrase)
@@ -311,9 +327,15 @@ def test_agensi_listing_assets_and_copy():
     assert len(example) >= 700
     assert "**Request:**" in example and "**Result:**" in example
 
+    compatibility = section("## Compatibility note", "## Pricing")
+    assert "Requires Docker for sandboxed test runs" in compatibility
+
     permissions = section("## Permissions review", "## Limitations and FAQ")
     for required in ("Docker", "Network access", "Reads files", "Writes files", "profile_data.py"):
         assert required in permissions
+    assert "**Services:**" in permissions
+    assert "required service for sandboxed test runs" in permissions
+    assert "Docker is optional" not in listing
 
     logo = REPO_ROOT / "agensi" / "logo.png"
     data = logo.read_bytes()
@@ -426,12 +448,14 @@ def test_check_gates_standalone_security_and_dod(tmp_path, capsys):
         "API_KEY = 'abcd1234efgh5678'\n"
         "def run(x):\n"
         "    eval(x)\n"
+        "    exec(x)\n"
         "    subprocess.run(['ls'], shell=True)\n"
         "    # TODO finish\n",
     )
     issues = gates_tool.check_project_gates(tmp_path, "Build a CLI with tests, README and Dockerfile")
     messages = "\n".join(issue.message for issue in issues)
     assert "eval()" in messages
+    assert "exec()" in messages
     assert "enabled shell" in messages
     assert "hardcodes what looks like a secret" in messages
     assert "TODO marker" in messages
@@ -557,6 +581,8 @@ def test_run_sandbox_policy_and_fail_closed(tmp_path, monkeypatch, capsys):
         user="1000:1000",
     )
     joined = " ".join(args)
+    assert "rm -rf" not in sandbox_tool.CLEANUP
+    assert "-delete" in sandbox_tool.CLEANUP
     assert "--network none" in joined
     assert "--cap-drop ALL" in joined
     assert "no-new-privileges:true" in joined

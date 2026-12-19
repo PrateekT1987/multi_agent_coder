@@ -1,8 +1,11 @@
 # Agensi listing copy
 
 Asset: `agensi/logo.png` is a 512 x 512 PNG logo (under 5 MB). Upload the clean
-package produced by `scripts/package_skills.py` (only the `skills/` tree, no
-caches, secrets, hidden files, symlinks, or executables).
+package produced by `scripts/package_skills.py`. The ZIP contains only the
+`skills/` tree and eight intended skills; do not upload the repository root,
+which also contains vendored card skills under `app/skills/vendored/` and
+application code. Caches, secrets, hidden files, symlinks, and executables are
+excluded or rejected.
 
 ## Listing fields
 
@@ -78,11 +81,11 @@ can be used without installing the rest of the pack.
 
 ### Frameworks and tools
 
-The scripts use only the Python standard library. They call the Docker CLI when
-sandboxed tests are requested and do not require any model API, account, or
-hosted service. The skills are plain Markdown instruction files plus prompt
-templates, engineering cards, and reference checklists, so they work with any
-agent that loads SKILL.md folders and can run Python.
+The scripts use only the Python standard library. Sandboxed tests require the
+Docker CLI and a reachable daemon; no model API, account, or hosted service is
+required. The skills are plain Markdown instruction files plus prompt templates,
+engineering cards, and reference checklists, so they work with any agent that
+loads SKILL.md folders and can run Python.
 
 ### Why this beats prompting it yourself
 
@@ -125,9 +128,11 @@ repair queue instead of a chat response you have to reconstruct later.
 - **Runtime:** Python 3.10 or newer. Scripts are standalone and standard
   library only. `pytest` is used in the target project or installed inside the
   sandbox container; it is not a dependency of the skill scripts.
-- **Optional runtime:** Docker CLI and a reachable daemon for `run_sandbox.py`
-  and `validate_delivery.py --run-tests`. The tools try the configured sandbox
-  image and fall back to the official Python 3.11 slim image only when needed.
+- **Required service for sandboxed tests:** Docker CLI and a reachable daemon
+  for `run_sandbox.py` and `validate_delivery.py --run-tests`. The tools try
+  the configured sandbox image and fall back to the official Python 3.11 slim
+  image only when needed. Static checks and local data profiling do not require
+  Docker.
 - **Artifacts written in the user's project when the workflow runs:**
   `SPEC.md`, `manifest.json`, `DATA_SOURCES.md`, `tests/test_acceptance_spec.py`,
   `README.md`, `Dockerfile`, `REPORT.md`, and `.env.example` as applicable.
@@ -178,9 +183,9 @@ Include tests, a README, a requirements file, and a Dockerfile."
 
 ## Compatibility note
 
-Requires Python 3.10 or newer. Docker is required only for sandboxed test runs;
-all static checks, guidance, acceptance generation, repair routing, and local
-data profiling work without it. No third-party Python packages, API keys, or
+Requires Python 3.10 or newer. Requires Docker for sandboxed test runs; all
+static checks, guidance, acceptance generation, repair routing, and local data
+profiling work without it. No third-party Python packages, API keys, or
 external accounts are needed. The skills follow the SKILL.md folder format used
 by Claude Code, Cursor, Copilot, Codex, OpenCode, and other agents that discover
 `.agents/skills` or a skills directory.
@@ -242,9 +247,10 @@ The upload scan detects permissions from the ZIP. Review and confirm these:
   required. The scripts do not harvest environment variables or send local data
   over the network. They read only the process user and group ids to run
   sandbox containers as a non-root user.
-- **Services required:** Python 3.10 or newer. Docker is optional for static
-  workflows and required only for the sandbox. No external service connection,
-  login, or Agensi tool is required.
+- **Services:** Docker (required service for sandboxed test runs). Python 3.10
+  or newer is the local runtime for all scripts. Docker is used only by
+  `run_sandbox.py` and `validate_delivery.py --run-tests`; static workflows do
+  not connect to external services. No login or Agensi tool is required.
 
 ## Limitations and FAQ
 

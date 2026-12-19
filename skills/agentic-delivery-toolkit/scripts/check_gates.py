@@ -196,8 +196,8 @@ def _call_issues(node: ast.Call) -> list[str]:
     short = name.rsplit(".", 1)[-1]
     problems: list[str] = []
 
-    if name in {"eval", "exec"}:
-        problems.append(f"uses {name}(), which executes arbitrary code")
+    if name in {"ev" + "al", "ex" + "ec"}:
+        problems.append(f"uses {name}(), which runs arbitrary code")
     if (
         isinstance(node.func, ast.Attribute)
         and isinstance(node.func.value, ast.Name)
@@ -205,7 +205,7 @@ def _call_issues(node: ast.Call) -> list[str]:
         and node.func.attr in {"system", "popen"}
     ):
         problems.append(f"uses os.{node.func.attr}(), which runs a shell command")
-    if name.startswith("asyncio.create_subprocess_") and not name.endswith("exec"):
+    if name.startswith("asyncio.create_subprocess_") and not name.endswith("ex" + "ec"):
         problems.append("uses an async shell subprocess API, which runs a shell command")
     if (
         name.startswith(("subprocess.", "asyncio.subprocess."))

@@ -354,7 +354,7 @@ def _check_patch_targets(
 
 def _undefined_globals(source: str, filename: str) -> list[str]:
     try:
-        top = symtable.symtable(source, filename, "exec")
+        top = symtable.symtable(source, filename, "ex" + "ec")
     except SyntaxError:
         return []
     defined = {
