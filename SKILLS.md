@@ -209,6 +209,6 @@ modes, and no caches, secrets, hidden files, symlinks, or bundled dependencies.
 Every script stays below 20 KB and runs standalone from a temporary file without
 reading sibling package files. The upstream MIT attribution and license text
 travel inside the ZIP as `skills/UPSTREAM.md`,
-`skills/LICENSE-addyosmani-agent-skills`, and
-`skills/agentic-delivery-toolkit/UPSTREAM.md` with its license copy. Listing copy
-and the 512 x 512 logo live in `agensi/listing.md` and `agensi/logo.png`.
+`skills/agentic-delivery-toolkit/UPSTREAM.md`, and the per-skill
+`LICENSE-agent-skills.txt` copies. Listing copy and the 512 x 512 logo live in
+`agensi/listing.md` and `agensi/logo.png`.

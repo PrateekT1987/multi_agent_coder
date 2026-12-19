@@ -247,15 +247,17 @@ def test_packager_ships_mit_attribution_inside_skills_tree(tmp_path):
     assert data
     required = {
         "skills/UPSTREAM.md",
-        "skills/LICENSE-addyosmani-agent-skills",
         "skills/agentic-delivery-toolkit/UPSTREAM.md",
         "skills/agentic-delivery-toolkit/LICENSE-agent-skills.txt",
     }
     assert required <= set(names)
+    assert "skills/LICENSE-addyosmani-agent-skills" not in names
     archive_path = tmp_path / "package.zip"
     archive_path.write_bytes(data)
     with zipfile.ZipFile(archive_path) as archive:
-        license_text = archive.read("skills/LICENSE-addyosmani-agent-skills").decode("utf-8")
+        license_text = archive.read("skills/agentic-delivery-toolkit/LICENSE-agent-skills.txt").decode(
+            "utf-8"
+        )
         upstream = archive.read("skills/UPSTREAM.md").decode("utf-8")
         toolkit_upstream = archive.read("skills/agentic-delivery-toolkit/UPSTREAM.md").decode("utf-8")
     assert "MIT License" in license_text
